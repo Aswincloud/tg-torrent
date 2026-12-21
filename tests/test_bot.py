@@ -1,0 +1,281 @@
+import base64
+import socket
+import threading
+from types import SimpleNamespace
+
+import paramiko
+import pytest
+from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.hazmat.primitives import serialization
+
+import bot
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, text=""):
+        self.status_code = status_code
+        self.text = text
+
+    def __bool__(self):  # mirrors requests.Response: falsy on 4xx/5xx
+        return self.status_code < 400
+
+
+# --- allowlist ---------------------------------------------------------------
+
+def test_parse_allowed_users_tolerates_spaces_and_blanks():
+    assert bot._parse_allowed_users("1, 2 ,,3,") == [1, 2, 3]
+    assert bot._parse_allowed_users(" ") == []
+    assert bot._parse_allowed_users(None) == []
+
+
+def test_parse_allowed_users_rejects_garbage():
+    with pytest.raises(SystemExit):
+        bot._parse_allowed_users("1,@someone")
+
+
+def test_user_allowed():
+    assert bot.user_allowed(SimpleNamespace(from_user=SimpleNamespace(id=111)))
+    assert not bot.user_allowed(SimpleNamespace(from_user=SimpleNamespace(id=999)))
+    assert not bot.user_allowed(SimpleNamespace(from_user=None))
+
+
+# --- rename ------------------------------------------------------------------
+
+@pytest.mark.parametrize("requested, expected", [
+    ("Heat (1995)", "Heat (1995).mkv"),
+    ("Heat (1995).mkv", "Heat (1995).mkv"),
+    ("Heat (1995).MKV", "Heat (1995).mkv"),
+    # Dots in a title are not an extension: the real one must survive.
+    ("Dr. Strangelove (1964)", "Dr. Strangelove (1964).mkv"),
+    ("Movie 2.0", "Movie 2.0.mkv"),
+    ("Movie.mp4", "Movie.mp4.mkv"),
+    # Nothing that could move the file or smuggle control characters.
+    ("../../etc/passwd", "....etcpasswd.mkv"),
+    ("a\\b", "ab.mkv"),
+    ("two\nlines\x00", "twolines.mkv"),
+    ("  padded  ", "padded.mkv"),
+    ("-n", "-n.mkv"),
+])
+def test_build_new_name(requested, expected):
+    assert bot._build_new_name("/media/Movies/old name.mkv", requested) == (expected, None)
+
+
+@pytest.mark.parametrize("requested", ["", "   ", "/", "..", ".", "\n", ".mkv"])
+def test_build_new_name_rejects_empty(requested):
+    name, problem = bot._build_new_name("/media/Movies/old.mkv", requested)
+    assert name is None and problem == "empty name"
+
+
+def test_build_new_name_rejects_too_long():
+    assert bot._build_new_name("/m/old.mkv", "x" * 300) == (None, "name too long")
+    assert bot._build_new_name("/m/old.mkv", "é" * 126)[1] == "name too long"
+    assert bot._build_new_name("/m/old.mkv", "x" * 251)[0] == "x" * 251 + ".mkv"
+
+
+def test_build_new_name_without_original_extension():
+    assert bot._build_new_name("/m/README", "notes") == ("notes", None)
+
+
+def test_do_rename_quotes_paths(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (seen.append(cmd), (0, "OK\n", ""))[1])
+    ok, name = bot._do_rename("/media/It's here/old.mkv", "new; rm -rf $HOME `id`")
+    assert (ok, name) == (True, "new; rm -rf $HOME `id`.mkv")
+    assert seen == [
+        "test -e '/media/It'\"'\"'s here/old.mkv' "
+        "&& ! test -e '/media/It'\"'\"'s here/new; rm -rf $HOME `id`.mkv' "
+        "&& mv -n -- '/media/It'\"'\"'s here/old.mkv' "
+        "'/media/It'\"'\"'s here/new; rm -rf $HOME `id`.mkv' && echo OK"
+    ]
+
+
+def test_do_rename_same_name_is_a_noop(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("should not run"))
+    assert bot._do_rename("/m/Same.mkv", "Same") == (True, "Same.mkv")
+
+
+def test_do_rename_reports_ssh_errors(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (1, "", "ssh error: boom"))
+    assert bot._do_rename("/m/old.mkv", "new") == (False, "ssh error: boom")
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (1, "", ""))
+    assert bot._do_rename("/m/old.mkv", "new") == (False, "source missing or target already exists")
+
+
+def test_lookup_path_only_passes_alnum_tokens(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (seen.append(cmd), (0, "/m/a.mkv\n", ""))[1])
+    assert bot._lookup_path("ab'12\"; id") == "/m/a.mkv"
+    assert "$1==\"ab12id\"" in seen[0]
+    assert bot._lookup_path("';") is None
+    assert len(seen) == 1
+
+
+# --- qBittorrent replies -----------------------------------------------------
+
+@pytest.mark.parametrize("response, expected", [
+    (FakeResponse(200, "v5.0.2"), True),
+    (FakeResponse(200, "v4.6.7\n"), True),
+    (FakeResponse(200, "5.1.0beta1"), True),
+    (FakeResponse(200, "<!DOCTYPE html><title>Sign in</title>"), False),
+    (FakeResponse(200, ""), False),
+    (FakeResponse(200, "Forbidden"), False),
+    (FakeResponse(403, "v5.0.2"), False),
+    (None, False),
+])
+def test_is_qb_version(response, expected):
+    assert bot._is_qb_version(response) is expected
+
+
+@pytest.mark.parametrize("response, expected", [
+    (FakeResponse(200, "Ok."), True),
+    (FakeResponse(200, ""), True),
+    (FakeResponse(200, "Fails."), False),
+    (FakeResponse(415, ""), False),
+    (None, False),
+])
+def test_qb_add_ok(response, expected):
+    assert bot._qb_add_ok(response) is expected
+
+
+def test_qb_failure_text_is_short_and_plain():
+    assert "log in" in bot._qb_failure_text(None)
+    assert "already added" in bot._qb_failure_text(FakeResponse(200, "Fails."))
+    assert bot._qb_failure_text(FakeResponse(502, "<html>" + "x" * 9000)) == "HTTP 502"
+    assert len(bot._qb_failure_text(FakeResponse(500, "e" * 9000))) < 250
+
+
+def test_login_page_is_not_a_session(monkeypatch):
+    class Scraper:
+        headers = {}
+
+        def post(self, *a, **k):
+            return FakeResponse(200, "<html>login</html>")
+
+        def get(self, *a, **k):
+            return FakeResponse(200, "<html>login</html>")
+
+    monkeypatch.setattr(bot, "_qb_session", None)
+    monkeypatch.setattr(bot.cloudscraper, "create_scraper", lambda: Scraper())
+    assert bot.get_qb_session() is None
+    assert bot._qb_session is None
+
+
+def test_session_is_cached_and_revalidated(monkeypatch):
+    class Scraper:
+        headers = {}
+        version = "v5.0.2"
+
+        def post(self, *a, **k):
+            return FakeResponse(200, "Ok.")
+
+        def get(self, *a, **k):
+            return FakeResponse(200, self.version)
+
+    made = []
+    monkeypatch.setattr(bot, "_qb_session", None)
+    monkeypatch.setattr(bot.cloudscraper, "create_scraper", lambda: made.append(Scraper()) or made[-1])
+    first = bot.get_qb_session()
+    assert first is made[0] and bot.get_qb_session() is first
+    first.version = "<html>expired</html>"
+    assert bot.get_qb_session() is made[1]
+
+
+# --- /status -----------------------------------------------------------------
+
+def test_format_status_empty():
+    assert "No torrents" in bot._format_status([])
+
+
+def test_format_status_puts_unfinished_first_and_counts_the_rest():
+    torrents = [{"name": f"done{i}", "progress": 1, "state": "uploading", "added_on": i} for i in range(25)]
+    torrents.append({"name": "old", "progress": 0.5, "state": "downloading", "added_on": 1})
+    torrents.append({"name": "new", "progress": 0.25, "state": "stalledDL", "added_on": 2})
+    lines = bot._format_status(torrents).split("\n")
+    assert lines[0] == "📥 new — 25.0% (stalledDL)"
+    assert lines[1] == "📥 old — 50.0% (downloading)"
+    assert lines[2] == "✅ done24 — 100.0% (uploading)"
+    assert lines[-1] == "…and 7 more"
+    assert len(lines) == 21
+
+
+def test_format_status_survives_missing_fields():
+    assert bot._format_status([{}]) == "📥 ? — 0.0% (unknown)"
+
+
+# --- SSH host key ------------------------------------------------------------
+
+def _new_key():
+    pem = ed25519.Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption())
+    import io
+    return paramiko.Ed25519Key.from_private_key(io.StringIO(pem.decode()))
+
+
+def test_parse_host_key_accepts_keyscan_and_bare_forms():
+    key = _new_key()
+    for line in (f"ssh-ed25519 {key.get_base64()}",
+                 f"example.com ssh-ed25519 {key.get_base64()} comment",
+                 f"[example.com]:2222 ssh-ed25519 {key.get_base64()}"):
+        assert bot._parse_host_key(line) == key
+    assert bot._parse_host_key("ssh-ed25519") is None
+    assert bot._parse_host_key("ssh-ed25519 not-base64!") is None
+    assert bot._parse_host_key("nonsense") is None
+
+
+class _Server(paramiko.ServerInterface):
+    def check_auth_publickey(self, username, key):
+        return paramiko.AUTH_SUCCESSFUL
+
+    def get_allowed_auths(self, username):
+        return "publickey"
+
+
+def _serve_once(host_key):
+    """Start a one-connection SSH server on localhost; returns its port."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+
+    def run():
+        conn, _ = sock.accept()
+        transport = paramiko.Transport(conn)
+        transport.add_server_key(host_key)
+        try:
+            transport.start_server(server=_Server())
+            transport.join(5)
+        except Exception:
+            pass
+        finally:
+            transport.close()
+            sock.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize("pinned_matches", [True, False])
+def test_ssh_client_enforces_pinned_host_key(monkeypatch, pinned_matches):
+    server_key, client_key = _new_key(), _new_key()
+    port = _serve_once(server_key)
+    monkeypatch.setattr(bot, "SSH_HOST", "127.0.0.1")
+    monkeypatch.setattr(bot, "SSH_PORT", port)
+    monkeypatch.setattr(bot, "_ssh_host_key", server_key if pinned_matches else _new_key())
+    cli = bot._ssh_client()
+    try:
+        if pinned_matches:
+            cli.connect("127.0.0.1", port=port, username="u", pkey=client_key,
+                        timeout=10, allow_agent=False, look_for_keys=False)
+            assert cli.get_transport().is_authenticated()
+        else:
+            with pytest.raises(paramiko.BadHostKeyException):
+                cli.connect("127.0.0.1", port=port, username="u", pkey=client_key,
+                            timeout=10, allow_agent=False, look_for_keys=False)
+    finally:
+        cli.close()
+
+
+# --- health check ------------------------------------------------------------
+
+def test_health_endpoint():
+    r = bot.server.test_client().get("/")
+    assert r.status_code == 200 and b"running" in r.data

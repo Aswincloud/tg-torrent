@@ -1,5 +1,7 @@
 import os
 import io
+import shlex
+import base64
 import asyncio
 import threading
 import posixpath
@@ -16,7 +18,20 @@ API_HASH = os.environ.get("API_HASH")
 QB_URL = os.environ.get("QB_URL", "http://localhost:8080")
 QB_USERNAME = os.environ.get("QB_USERNAME")
 QB_PASSWORD = os.environ.get("QB_PASSWORD")
-ALLOWED_USERS = [int(x) for x in os.environ.get("ALLOWED_USERS", "").split(",") if x]
+def _parse_allowed_users(raw):
+    """Parse a comma-separated list of Telegram user ids, tolerating spaces."""
+    users = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            users.append(int(part))
+        except ValueError:
+            raise SystemExit(f"ALLOWED_USERS must be comma-separated numeric Telegram user ids (bad entry: {part!r})")
+    return users
+
+ALLOWED_USERS = _parse_allowed_users(os.environ.get("ALLOWED_USERS", ""))
 if not ALLOWED_USERS:
     # Fail closed: without an allowlist every Telegram user could add torrents
     # and rename files on the media server.
@@ -37,6 +52,47 @@ SSH_KEY = os.environ.get("SSH_KEY", "")          # private key contents (PEM/Ope
 # Token->path queue file on the server (written by the qBittorrent sort hook),
 # in the SSH user's home so the bot can read it over SSH.
 RENAME_QUEUE = os.environ.get("RENAME_QUEUE", "/home/aswin/Movies/.rename_queue.tsv")
+# Optional but strongly recommended: the server's public host key, as printed by
+# `ssh-keyscan` or found in known_hosts ("ssh-ed25519 AAAA...", with or without
+# a leading hostname). When set, the bot refuses to talk to any other server.
+SSH_HOST_KEY = os.environ.get("SSH_HOST_KEY", "").strip()
+
+# Telegram bots can receive files up to 2 GB; real .torrent files are tiny.
+MAX_TORRENT_BYTES = 10 * 1024 * 1024
+# Longest file name most Linux filesystems accept, in bytes.
+MAX_NAME_BYTES = 255
+
+def _parse_host_key(line):
+    """Parse a known_hosts-style line into a paramiko key. Returns None if invalid."""
+    parts = line.split()
+    for i, part in enumerate(parts[:-1]):
+        if part.startswith(("ssh-", "ecdsa-", "sk-")):
+            try:
+                return paramiko.PKey.from_type_string(part, base64.b64decode(parts[i + 1], validate=True))
+            except Exception:
+                return None
+    return None
+
+_ssh_host_key = _parse_host_key(SSH_HOST_KEY) if SSH_HOST_KEY else None
+if SSH_HOST_KEY and _ssh_host_key is None:
+    raise SystemExit("SSH_HOST_KEY is set but could not be parsed; expected e.g. 'ssh-ed25519 AAAA...'")
+if SSH_KEY and _ssh_host_key is None:
+    print("WARNING: SSH_HOST_KEY is not set; the SSH server's identity is not verified. "
+          "Set it to the server's public host key (see README).")
+
+def _ssh_client():
+    """Build an SSH client that only trusts SSH_HOST_KEY when one is configured."""
+    cli = paramiko.SSHClient()
+    if _ssh_host_key is not None:
+        # Same name paramiko looks up on connect: "host" or "[host]:port".
+        name = SSH_HOST if SSH_PORT == 22 else f"[{SSH_HOST}]:{SSH_PORT}"
+        cli.get_host_keys().add(name, _ssh_host_key.get_name(), _ssh_host_key)
+        cli.set_missing_host_key_policy(paramiko.RejectPolicy())
+    else:
+        # Legacy behaviour, kept so existing deployments keep working until
+        # SSH_HOST_KEY is configured.
+        cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    return cli
 
 def _ssh_run(cmd):
     """Run a command over SSH as SSH_USER, return (rc, stdout, stderr)."""
@@ -51,10 +107,10 @@ def _ssh_run(cmd):
             continue
     if key is None:
         return (1, "", "could not parse SSH_KEY")
-    cli = paramiko.SSHClient()
-    cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    cli = _ssh_client()
     try:
-        cli.connect(SSH_HOST, port=SSH_PORT, username=SSH_USER, pkey=key, timeout=20)
+        cli.connect(SSH_HOST, port=SSH_PORT, username=SSH_USER, pkey=key, timeout=20,
+                    allow_agent=False, look_for_keys=False)
         _in, _out, _err = cli.exec_command(cmd, timeout=30)
         rc = _out.channel.recv_exit_status()
         return (rc, _out.read().decode(errors="replace"), _err.read().decode(errors="replace"))
@@ -70,36 +126,55 @@ def _lookup_path(token):
     if not safe:
         return None
     rc, out, _ = _ssh_run(
-        f"awk -F'\\t' '$1==\"{safe}\"{{print $2; exit}}' {RENAME_QUEUE} 2>/dev/null"
+        f"awk -F'\\t' '$1==\"{safe}\"{{print $2; exit}}' {shlex.quote(RENAME_QUEUE)} 2>/dev/null"
     )
     p = out.strip()
     return p or None
+
+def _build_new_name(old_path, requested):
+    """Turn the name a user typed into a safe file name next to old_path.
+
+    The original extension is always kept. Returns (new_name, None) on success
+    or (None, reason) when the request cannot be used.
+    """
+    # Path separators would move the file; control characters (newlines, NUL,
+    # ...) make names that break shell tools and media scanners.
+    name = "".join(c for c in requested if c not in "/\\" and c.isprintable()).strip()
+    if not name or name in (".", ".."):
+        return (None, "empty name")
+    _, ext = posixpath.splitext(old_path)
+    # Always keep the real extension. Only treat what the user typed as an
+    # extension when it IS the original one; titles such as "Dr. Strangelove
+    # (1964)" or "Movie 2.0" contain dots that are not extensions.
+    if ext and name.lower().endswith(ext.lower()):
+        name = name[:len(name) - len(ext)].rstrip()
+        if not name:
+            return (None, "empty name")
+    name += ext
+    if len(name.encode("utf-8")) > MAX_NAME_BYTES:
+        return (None, "name too long")
+    return (name, None)
 
 def _do_rename(old_path, new_base):
     """Rename old_path's basename to new_base (extension preserved). Returns (ok, msg)."""
     old_path = old_path.strip()
     if not old_path or "\n" in old_path or "\x00" in old_path:
         return (False, "bad source path")
-    # sanitize requested name: strip path separators and dangerous chars
-    new_base = new_base.strip().strip("/").replace("/", "").replace("\x00", "")
-    if not new_base:
-        return (False, "empty name")
+    new_base, problem = _build_new_name(old_path, new_base)
+    if problem:
+        return (False, problem)
     d = posixpath.dirname(old_path)
-    _, ext = posixpath.splitext(old_path)
-    # if user already typed an extension, don't double it
-    if not posixpath.splitext(new_base)[1]:
-        new_base = new_base + ext
     new_path = posixpath.join(d, new_base)
     if new_path == old_path:
         return (True, new_base)
-    # shell-quote both paths with single quotes (escape embedded quotes)
-    def q(s): return "'" + s.replace("'", "'\\''") + "'"
+    # "--" stops a path that starts with "-" from being read as an option.
+    q = shlex.quote
     cmd = (f"test -e {q(old_path)} && ! test -e {q(new_path)} "
-           f"&& mv -n {q(old_path)} {q(new_path)} && echo OK")
+           f"&& mv -n -- {q(old_path)} {q(new_path)} && echo OK")
     rc, out, err = _ssh_run(cmd)
     if "OK" in out:
         return (True, new_base)
-    if rc == 1 and not out:
+    if rc == 1 and not out and not err.strip():
         return (False, "source missing or target already exists")
     return (False, (err or out or "rename failed").strip()[:200])
 
@@ -108,17 +183,54 @@ server = Flask(__name__)
 
 # Cached session
 _qb_session = None
+_qb_lock = threading.Lock()
+
+def _is_qb_version(r):
+    """True when r is a real qBittorrent /app/version reply (e.g. "v5.0.2").
+
+    A 200 alone is not proof of a working session: a proxy or login page in
+    front of the WebUI (Cloudflare Access, a captive portal) also answers 200.
+    """
+    if r is None or r.status_code != 200:
+        return False
+    body = (r.text or "").strip()
+    return 0 < len(body) <= 32 and body.lstrip("v")[:1].isdigit() and "<" not in body
+
+def _qb_add_ok(r):
+    """True when qBittorrent accepted a torrents/add request.
+
+    Older WebUI versions answer 200 with the body "Fails." when nothing was
+    added (invalid link, duplicate torrent), so the status code is not enough.
+    """
+    if r is None or r.status_code != 200:
+        return False
+    return (r.text or "").strip().lower() != "fails."
+
+def _qb_failure_text(r):
+    """Short, chat-safe explanation of a failed qBittorrent request."""
+    if r is None:
+        return "could not log in to qBittorrent"
+    body = (r.text or "").strip()
+    if body.lower() == "fails.":
+        return "qBittorrent rejected it (invalid or already added)"
+    if not body or "<" in body:
+        return f"HTTP {r.status_code}"
+    return f"HTTP {r.status_code}: {body[:200]}"
 
 def get_qb_session():
+    with _qb_lock:
+        return _get_qb_session_locked()
+
+def _get_qb_session_locked():
     global _qb_session
     if _qb_session:
         # Test if still valid
         try:
-            r = _qb_session.get(f"{QB_URL}/api/v2/app/version", timeout=10)
-            if r.status_code == 200:
+            if _is_qb_version(_qb_session.get(f"{QB_URL}/api/v2/app/version", timeout=10)):
                 return _qb_session
         except Exception:
             pass
+        _qb_session = None
 
     session = cloudscraper.create_scraper()
     # Cloudflare Access service token: lets this bot through the Access login in
@@ -133,20 +245,55 @@ def get_qb_session():
         )
         # Verify via an authenticated call — works whether the server
         # replies "Ok." (200) or 204 No Content on a successful login.
-        v = session.get(f"{QB_URL}/api/v2/app/version", timeout=10)
-        if v.status_code == 200:
+        if _is_qb_version(session.get(f"{QB_URL}/api/v2/app/version", timeout=10)):
             _qb_session = session
             return session
+        print("qB login failed: version check did not return a qBittorrent version")
     except Exception as e:
-        print(f"qB login error: {e}")
+        # Only the exception type: the message can include the request URL.
+        print(f"qB login error: {type(e).__name__}")
     return None
+
+def _format_status(torrents, limit=20):
+    """Render the /status reply: unfinished downloads first, newest first."""
+    if not torrents:
+        return "📭 No torrents in qBittorrent."
+    def _progress(t):
+        try:
+            return float(t.get("progress") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    ordered = sorted(torrents, key=lambda t: (_progress(t) >= 1, -(t.get("added_on") or 0)))
+    lines = []
+    for t in ordered[:limit]:
+        done = _progress(t) >= 1
+        name = str(t.get("name") or "?")[:50]
+        lines.append(f"{'✅' if done else '📥'} {name} — {_progress(t) * 100:.1f}% ({t.get('state', 'unknown')})")
+    if len(ordered) > limit:
+        lines.append(f"…and {len(ordered) - limit} more")
+    return "\n".join(lines)
 
 @server.route("/")
 def home():
     return "Bot is running!", 200
 
 def user_allowed(message):
-    return message.from_user.id in ALLOWED_USERS
+    # from_user is None for anonymous/channel senders: never allowed.
+    return bool(message.from_user) and message.from_user.id in ALLOWED_USERS
+
+HELP_TEXT = (
+    "🤖 tg-torrent\n\n"
+    "/magnet <link> — add a magnet link\n"
+    "Send a .torrent file — add it to qBittorrent\n"
+    "/status — list torrents with progress\n"
+    "/ping — check the bot is alive\n"
+    "/help — show this message"
+)
+
+@app.on_message(filters.command(["start", "help"]) & filters.private)
+async def help_command(client, message):
+    if not user_allowed(message): return
+    await message.reply(HELP_TEXT)
 
 @app.on_message(filters.command("ping") & filters.private)
 async def ping(client, message):
@@ -167,10 +314,10 @@ async def add_magnet(client, message):
         return s.post(f"{QB_URL}/api/v2/torrents/add", data={"urls": magnet}, timeout=30)
 
     r = await asyncio.to_thread(_add)
-    if r and r.status_code == 200:
+    if _qb_add_ok(r):
         await message.reply("✅ Magnet added!")
     else:
-        await message.reply("❌ Failed to add magnet.")
+        await message.reply(f"❌ Failed to add magnet: {_qb_failure_text(r)}")
 
 @app.on_message(filters.document & filters.private)
 async def handle_torrent(client, message):
@@ -179,6 +326,9 @@ async def handle_torrent(client, message):
     fname = (message.document.file_name or "").lower()
     if not fname.endswith(".torrent"):
         await message.reply("⚠️ Please send a .torrent file.")
+        return
+    if (message.document.file_size or 0) > MAX_TORRENT_BYTES:
+        await message.reply("⚠️ That file is too large to be a .torrent file.")
         return
 
     try:
@@ -193,16 +343,16 @@ async def handle_torrent(client, message):
                               files={"torrents": f}, timeout=60)
 
         r = await asyncio.to_thread(_upload)
-        if r and r.status_code == 200:
+        if _qb_add_ok(r):
             await status_msg.edit("✅ Torrent added!")
         else:
-            await status_msg.edit(f"❌ Failed: {r.text if r else 'no session'}")
+            await status_msg.edit(f"❌ Failed: {_qb_failure_text(r)}")
     except FloodWait as e:
         await asyncio.sleep(e.value)
     except Exception as e:
         await message.reply(f"❌ Error: {e}")
     finally:
-        if 'file_path' in locals() and os.path.exists(file_path):
+        if locals().get('file_path') and os.path.exists(file_path):
             os.remove(file_path)
 
 @app.on_message(filters.command("status") & filters.private)
@@ -215,18 +365,18 @@ async def status(client, message):
         return s.get(f"{QB_URL}/api/v2/torrents/info", timeout=30)
 
     r = await asyncio.to_thread(_get)
-    if not r or r.status_code != 200:
+    if r is None or r.status_code != 200:
         await message.reply("⚠️ Failed to fetch info.")
         return
 
-    torrents = r.json()
-    if not torrents:
-        await message.reply("📭 No active downloads.")
+    try:
+        torrents = r.json()
+    except ValueError:
+        torrents = None
+    if not isinstance(torrents, list):
+        await message.reply("⚠️ qBittorrent sent an unexpected reply.")
         return
-
-    lines = [f"📥 {t['name'][:50]} — {t['progress']*100:.1f}% ({t['state']})"
-             for t in torrents[:20]]
-    await message.reply("\n".join(lines))
+    await message.reply(_format_status(torrents))
 
 from pyrogram import filters as _filters
 
