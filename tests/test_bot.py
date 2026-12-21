@@ -640,3 +640,47 @@ def test_ssh_run_refuses_a_server_with_the_wrong_host_key(monkeypatch):
 def test_ssh_run_without_a_key_does_not_connect(monkeypatch):
     monkeypatch.setattr(bot, "SSH_KEY", "")
     assert bot._ssh_run("true") == (1, "", "SSH_KEY not configured")
+
+
+# --- token lookup when the server cannot be reached ---------------------------
+
+def test_lookup_path_tells_unknown_token_from_unreachable_server(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (0, "", ""))
+    assert bot._lookup_path("abc") is None
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (2, "", ""))  # queue file missing
+    assert bot._lookup_path("abc") is None
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (1, "", "ssh error: host key mismatch"))
+    with pytest.raises(bot.ServerUnavailable, match="host key mismatch"):
+        bot._lookup_path("abc")
+
+
+def test_lookup_path_drops_non_ascii_token_characters(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (seen.append(cmd), (0, "", ""))[1])
+    bot._lookup_path("a\u00b2\u00e9b1")
+    assert '$1=="ab1"' in seen[0]
+
+
+def test_rename_handlers_report_an_unreachable_server(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (1, "", "ssh error: timed out"))
+    alerts = []
+
+    class Callback:
+        data = "rn:tok123"
+        from_user = SimpleNamespace(id=111)
+        message = None
+
+        async def answer(self, text=None, **k):
+            alerts.append(text)
+
+    class Client:
+        async def send_message(self, *a, **k):
+            pytest.fail("no prompt should be sent")
+
+    asyncio.run(bot.on_rename_button(Client(), Callback()))
+    assert alerts == ["Can't reach the media server: ssh error: timed out"]
+    assert len(alerts[0]) <= 200  # Telegram's limit for callback alerts
+
+    msg = FakeMessage("New name", reply_to=SimpleNamespace(text="x\nrn-token:tok123"))
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.shown() == ["⚠️ Can't reach the media server: ssh error: timed out"]

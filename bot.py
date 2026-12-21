@@ -147,15 +147,26 @@ def _ssh_run(cmd):
         try: cli.close()
         except Exception: pass
 
+class ServerUnavailable(Exception):
+    """The media server could not be asked (SSH not configured or failing)."""
+
 def _lookup_path(token):
-    """Resolve a short token to its real file path via the server queue file."""
-    safe = "".join(c for c in token if c.isalnum())  # token is alnum only
+    """Resolve a short token to its real file path via the server queue file.
+
+    Returns None when the token is unknown; raises ServerUnavailable when the
+    server could not be asked at all, so the two are not confused.
+    """
+    safe = "".join(c for c in token if c.isascii() and c.isalnum())  # token is alnum only
     if not safe:
         return None
-    rc, out, _ = _ssh_run(
+    rc, out, err = _ssh_run(
         f"awk -F'\\t' '$1==\"{safe}\"{{print $2; exit}}' {shlex.quote(RENAME_QUEUE)} 2>/dev/null"
     )
     p = out.strip()
+    # The command silences its own stderr, so any error text here comes from
+    # the SSH layer (no key, connection refused, host key mismatch, timeout).
+    if not p and rc != 0 and err.strip():
+        raise ServerUnavailable(err.strip()[:150])
     return p or None
 
 def _build_new_name(old_path, requested):
@@ -444,7 +455,11 @@ async def on_rename_button(client, cq):
     if not _user_id_allowed(cq.from_user.id):
         await cq.answer("Not allowed", show_alert=True); return
     token = cq.data.split(":", 1)[1]
-    path = await asyncio.to_thread(_lookup_path, token)
+    try:
+        path = await asyncio.to_thread(_lookup_path, token)
+    except ServerUnavailable as e:
+        await cq.answer(f"Can't reach the media server: {e}", show_alert=True)
+        return
     if not path:
         await cq.answer("File not found (already renamed or removed).", show_alert=True)
         return
@@ -471,7 +486,11 @@ async def on_rename_reply(client, message):
         return  # not a reply to our rename prompt; ignore
     token = replied.text.split("rn-token:", 1)[1].strip()
     new_name = message.text.strip()
-    path = await asyncio.to_thread(_lookup_path, token)
+    try:
+        path = await asyncio.to_thread(_lookup_path, token)
+    except ServerUnavailable as e:
+        await message.reply(f"⚠️ Can't reach the media server: {e}")
+        return
     if not path:
         await message.reply("⚠️ File not found (already renamed or removed).")
         return
