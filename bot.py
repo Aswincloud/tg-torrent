@@ -14,10 +14,22 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ForceReply
 from pyrogram.errors import FloodWait
 
+def _require_env(names, environ=None):
+    """Stop with a readable message when a mandatory setting is missing."""
+    environ = os.environ if environ is None else environ
+    missing = [n for n in names if not (environ.get(n) or "").strip()]
+    if missing:
+        raise SystemExit("Missing required environment variable(s): " + ", ".join(missing))
+
+_require_env(("BOT_TOKEN", "API_ID", "API_HASH"))
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
-API_ID = int(os.environ.get("API_ID"))
+try:
+    API_ID = int(os.environ.get("API_ID"))
+except ValueError:
+    raise SystemExit("API_ID must be a number (the api_id from my.telegram.org)")
 API_HASH = os.environ.get("API_HASH")
-QB_URL = os.environ.get("QB_URL", "http://localhost:8080")
+# No trailing slash, so f"{QB_URL}/api/..." never produces "//api/...".
+QB_URL = os.environ.get("QB_URL", "http://localhost:8080").strip().rstrip("/")
 QB_USERNAME = os.environ.get("QB_USERNAME")
 QB_PASSWORD = os.environ.get("QB_PASSWORD")
 def _parse_allowed_users(raw):
@@ -63,6 +75,9 @@ SSH_HOST_KEY = os.environ.get("SSH_HOST_KEY", "").strip()
 RENAME_ROOTS = [posixpath.normpath(p) for p in os.environ.get("RENAME_ROOTS", "").split(":") if p.strip()]
 if any(not p.startswith("/") for p in RENAME_ROOTS):
     raise SystemExit("RENAME_ROOTS must be a colon-separated list of absolute paths")
+
+# Seconds to wait for output from a command run over SSH before giving up.
+SSH_CMD_TIMEOUT = 30
 
 # Telegram bots can receive files up to 2 GB; real .torrent files are tiny.
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
@@ -117,12 +132,17 @@ def _ssh_run(cmd):
     cli = _ssh_client()
     try:
         cli.connect(SSH_HOST, port=SSH_PORT, username=SSH_USER, pkey=key, timeout=20,
+                    banner_timeout=20, auth_timeout=20,
                     allow_agent=False, look_for_keys=False)
-        _in, _out, _err = cli.exec_command(cmd, timeout=30)
+        _in, _out, _err = cli.exec_command(cmd, timeout=SSH_CMD_TIMEOUT)
+        # Read before asking for the exit status: reads honour the timeout,
+        # while recv_exit_status() alone would wait forever on a stuck command.
+        out = _out.read().decode(errors="replace")
+        err = _err.read().decode(errors="replace")
         rc = _out.channel.recv_exit_status()
-        return (rc, _out.read().decode(errors="replace"), _err.read().decode(errors="replace"))
+        return (rc, out, err)
     except Exception as e:
-        return (1, "", f"ssh error: {e}")
+        return (1, "", f"ssh error: {e or type(e).__name__}")
     finally:
         try: cli.close()
         except Exception: pass
@@ -233,7 +253,7 @@ def _qb_add_ok(r):
 def _qb_failure_text(r):
     """Short, chat-safe explanation of a failed qBittorrent request."""
     if r is None:
-        return "could not log in to qBittorrent"
+        return "could not reach or log in to qBittorrent"
     body = (r.text or "").strip()
     if body.lower() == "fails.":
         return "qBittorrent rejected it (invalid or already added)"
@@ -277,6 +297,19 @@ def _get_qb_session_locked():
         # Only the exception type: the message can include the request URL.
         print(f"qB login error: {type(e).__name__}")
     return None
+
+def _qb_request(method, path, **kwargs):
+    """Call the qBittorrent WebUI API. Returns the response, or None when the
+    login failed or the request itself failed (timeout, connection error)."""
+    s = get_qb_session()
+    if not s:
+        return None
+    try:
+        return s.request(method, f"{QB_URL}{path}", **kwargs)
+    except Exception as e:
+        # Only the exception type: the message can include the request URL.
+        print(f"qB request error on {path}: {type(e).__name__}")
+        return None
 
 def _format_status(torrents, limit=20):
     """Render the /status reply: unfinished downloads first, newest first."""
@@ -325,12 +358,8 @@ async def ping(client, message):
     await message.reply("🏓 Pong!")
 
 async def _queue_magnet(message, magnet):
-    def _add():
-        s = get_qb_session()
-        if not s: return None
-        return s.post(f"{QB_URL}/api/v2/torrents/add", data={"urls": magnet}, timeout=30)
-
-    r = await asyncio.to_thread(_add)
+    r = await asyncio.to_thread(_qb_request, "POST", "/api/v2/torrents/add",
+                                data={"urls": magnet}, timeout=30)
     if _qb_add_ok(r):
         await message.reply("✅ Magnet added!")
     else:
@@ -368,16 +397,16 @@ async def handle_torrent(client, message):
 
     try:
         status_msg = await message.reply("⬇️ Downloading...")
-        file_path = await message.download()
-
-        def _upload():
-            s = get_qb_session()
-            if not s: return None
-            with open(file_path, "rb") as f:
-                return s.post(f"{QB_URL}/api/v2/torrents/add",
-                              files={"torrents": f}, timeout=60)
-
-        r = await asyncio.to_thread(_upload)
+        # Keep the file in memory: nothing is written to disk, so the name the
+        # sender gave the file never becomes part of a local path.
+        buf = await message.download(in_memory=True)
+        if buf is None:
+            await status_msg.edit("❌ Failed: could not download the file from Telegram.")
+            return
+        data = buf.getvalue()
+        r = await asyncio.to_thread(
+            _qb_request, "POST", "/api/v2/torrents/add",
+            files={"torrents": ("upload.torrent", data, "application/x-bittorrent")}, timeout=60)
         if _qb_add_ok(r):
             await status_msg.edit("✅ Torrent added!")
         else:
@@ -385,21 +414,13 @@ async def handle_torrent(client, message):
     except FloodWait as e:
         await asyncio.sleep(e.value)
     except Exception as e:
-        await message.reply(f"❌ Error: {e}")
-    finally:
-        if locals().get('file_path') and os.path.exists(file_path):
-            os.remove(file_path)
+        await message.reply(f"❌ Error: {type(e).__name__}")
 
 @app.on_message(filters.command("status") & filters.private)
 async def status(client, message):
     if not user_allowed(message): return
 
-    def _get():
-        s = get_qb_session()
-        if not s: return None
-        return s.get(f"{QB_URL}/api/v2/torrents/info", timeout=30)
-
-    r = await asyncio.to_thread(_get)
+    r = await asyncio.to_thread(_qb_request, "GET", "/api/v2/torrents/info", timeout=30)
     if r is None or r.status_code != 200:
         await message.reply("⚠️ Failed to fetch info.")
         return

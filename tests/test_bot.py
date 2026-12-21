@@ -327,7 +327,7 @@ def test_usage_and_help_keep_their_placeholders():
 
 def test_status_shows_names_verbatim(monkeypatch):
     class Session:
-        def get(self, *a, **k):
+        def request(self, *a, **k):
             r = FakeResponse(200, "")
             r.json = lambda: [{"name": "Some__Show__S01 **x** <b>`y`", "progress": 0.5, "state": "downloading"}]
             return r
@@ -340,7 +340,7 @@ def test_status_shows_names_verbatim(monkeypatch):
 
 def test_status_handles_non_json_reply(monkeypatch):
     class Session:
-        def get(self, *a, **k):
+        def request(self, *a, **k):
             r = FakeResponse(200, "<html>")
             r.json = lambda: (_ for _ in ()).throw(ValueError("no json"))
             return r
@@ -355,8 +355,9 @@ class _AddSession:
     def __init__(self, body="Ok."):
         self.body, self.posted = body, []
 
-    def post(self, url, data=None, **k):
-        self.posted.append(data)
+    def request(self, method, url, data=None, files=None, **k):
+        assert (method, url) == ("POST", "http://qb.invalid/api/v2/torrents/add")
+        self.posted.append(data if files is None else files)
         return FakeResponse(200, self.body)
 
 
@@ -460,3 +461,182 @@ def test_do_rename_refuses_paths_outside_roots(monkeypatch):
     monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("should not run"))
     ok, reason = bot._do_rename("/home/user/.ssh/authorized_keys", "x")
     assert not ok and "outside" in reason
+
+
+# --- qBittorrent request failures ---------------------------------------------
+
+class _BrokenSession:
+    def request(self, *a, **k):
+        raise ConnectionError("http://qb.invalid/api secret-looking detail")
+
+
+def test_network_errors_get_a_reply_instead_of_silence(monkeypatch, capsys):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _BrokenSession())
+    msg = FakeMessage("/magnet magnet:?xt=1")
+    asyncio.run(bot.add_magnet(None, msg))
+    assert msg.shown() == ["❌ Failed to add magnet: could not reach or log in to qBittorrent"]
+    msg = FakeMessage("/status")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["⚠️ Failed to fetch info."]
+    assert "qb.invalid" not in capsys.readouterr().out
+
+
+# --- .torrent uploads ---------------------------------------------------------
+
+class FakeDocumentMessage(FakeMessage):
+    def __init__(self, file_name, payload=b"d4:infoe", file_size=None):
+        super().__init__("")
+        self.document = SimpleNamespace(file_name=file_name,
+                                        file_size=len(payload) if file_size is None else file_size)
+        self.payload, self.download_calls = payload, []
+
+    async def download(self, **kwargs):
+        self.download_calls.append(kwargs)
+        import io
+        return io.BytesIO(self.payload)
+
+    async def edit(self, text, parse_mode=None, **kwargs):
+        self.sent.append((text, parse_mode))
+
+
+def test_torrent_upload_stays_in_memory_and_ignores_sender_file_name(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeDocumentMessage("../../outside/Evil Name.TORRENT")
+    asyncio.run(bot.handle_torrent(None, msg))
+    assert msg.download_calls == [{"in_memory": True}]
+    assert session.posted == [{"torrents": ("upload.torrent", b"d4:infoe", "application/x-bittorrent")}]
+    assert msg.shown() == ["⬇️ Downloading...", "✅ Torrent added!"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_torrent_upload_rejects_wrong_type_and_oversize(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    msg = FakeDocumentMessage("holiday.jpg")
+    asyncio.run(bot.handle_torrent(None, msg))
+    big = FakeDocumentMessage("big.torrent", file_size=bot.MAX_TORRENT_BYTES + 1)
+    asyncio.run(bot.handle_torrent(None, big))
+    assert msg.download_calls == [] and big.download_calls == []
+    assert "Please send a .torrent" in msg.shown()[0] and "too large" in big.shown()[0]
+
+
+def test_torrent_upload_reports_qbittorrent_failure(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _BrokenSession())
+    msg = FakeDocumentMessage("a.torrent")
+    asyncio.run(bot.handle_torrent(None, msg))
+    assert msg.shown()[-1] == "❌ Failed: could not reach or log in to qBittorrent"
+
+
+# --- startup configuration ----------------------------------------------------
+
+def test_require_env_names_what_is_missing():
+    bot._require_env(("A", "B"), {"A": "1", "B": "2"})
+    with pytest.raises(SystemExit) as exc:
+        bot._require_env(("A", "B", "C"), {"A": "1", "B": " "})
+    assert "B, C" in str(exc.value)
+
+
+def test_qb_url_has_no_trailing_slash():
+    assert not bot.QB_URL.endswith("/")
+
+
+# --- running commands over SSH ------------------------------------------------
+
+class _ExecServer(paramiko.ServerInterface):
+    def __init__(self):
+        self.command = None
+        self.got_exec = threading.Event()
+
+    def check_auth_publickey(self, username, key):
+        return paramiko.AUTH_SUCCESSFUL
+
+    def get_allowed_auths(self, username):
+        return "publickey"
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_exec_request(self, channel, command):
+        self.command = command.decode()
+        self.got_exec.set()
+        return True
+
+
+def _serve_exec(host_key, respond):
+    """One-connection SSH server; respond(channel) answers the exec request."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    server = _ExecServer()
+
+    def run():
+        conn, _ = sock.accept()
+        transport = paramiko.Transport(conn)
+        transport.add_server_key(host_key)
+        try:
+            transport.start_server(server=server)
+            channel = transport.accept(10)
+            if channel is not None and server.got_exec.wait(10):
+                respond(channel)
+            transport.join(5)
+        except Exception:
+            pass
+        finally:
+            transport.close()
+            sock.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return server, sock.getsockname()[1]
+
+
+def _private_pem():
+    return ed25519.Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption()).decode()
+
+
+def _point_bot_at(monkeypatch, port, host_key):
+    monkeypatch.setattr(bot, "SSH_HOST", "127.0.0.1")
+    monkeypatch.setattr(bot, "SSH_PORT", port)
+    monkeypatch.setattr(bot, "SSH_KEY", _private_pem())
+    monkeypatch.setattr(bot, "_ssh_host_key", host_key)
+
+
+def test_ssh_run_returns_output_and_exit_status(monkeypatch):
+    def respond(channel):
+        channel.sendall(b"hello\n")
+        channel.sendall_stderr(b"warn\n")
+        channel.send_exit_status(3)
+        channel.close()
+
+    host_key = _new_key()
+    server, port = _serve_exec(host_key, respond)
+    _point_bot_at(monkeypatch, port, host_key)
+    assert bot._ssh_run("echo hello") == (3, "hello\n", "warn\n")
+    assert server.command == "echo hello"
+
+
+def test_ssh_run_gives_up_on_a_stuck_command(monkeypatch):
+    release = threading.Event()
+    host_key = _new_key()
+    server, port = _serve_exec(host_key, lambda channel: release.wait(20))
+    _point_bot_at(monkeypatch, port, host_key)
+    monkeypatch.setattr(bot, "SSH_CMD_TIMEOUT", 0.5)
+    try:
+        rc, out, err = bot._ssh_run("sleep forever")
+    finally:
+        release.set()
+    assert rc == 1 and out == "" and err.startswith("ssh error")
+
+
+def test_ssh_run_refuses_a_server_with_the_wrong_host_key(monkeypatch):
+    server, port = _serve_exec(_new_key(), lambda channel: channel.close())
+    _point_bot_at(monkeypatch, port, _new_key())
+    rc, out, err = bot._ssh_run("echo hello")
+    assert rc == 1 and err.startswith("ssh error") and server.command is None
+
+
+def test_ssh_run_without_a_key_does_not_connect(monkeypatch):
+    monkeypatch.setattr(bot, "SSH_KEY", "")
+    assert bot._ssh_run("true") == (1, "", "SSH_KEY not configured")
