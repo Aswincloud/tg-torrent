@@ -279,3 +279,184 @@ def test_ssh_client_enforces_pinned_host_key(monkeypatch, pinned_matches):
 def test_health_endpoint():
     r = bot.server.test_client().get("/")
     assert r.status_code == 200 and b"running" in r.data
+
+
+# --- message formatting and handlers -----------------------------------------
+
+import asyncio
+
+from pyrogram.enums import ParseMode
+from pyrogram.parser import Parser
+
+
+def _rendered(text, mode):
+    """What Telegram would display for text sent with the given parse mode."""
+    return asyncio.run(Parser(None).parse(text, mode))["message"]
+
+
+class FakeMessage:
+    def __init__(self, text="", user_id=111, reply_to=None):
+        self.text = text
+        self.command = text.split() if text.startswith("/") else None
+        self.from_user = SimpleNamespace(id=user_id)
+        self.reply_to_message = reply_to
+        self.chat = SimpleNamespace(id=user_id)
+        self.sent = []  # (text, parse_mode) of every reply
+
+    async def reply(self, text, parse_mode=None, **kwargs):
+        self.sent.append((text, parse_mode))
+        return self
+
+    def shown(self):
+        """Replies as the user would see them (client default: plain text)."""
+        return [_rendered(t, m or ParseMode.DISABLED) for t, m in self.sent]
+
+
+def test_client_sends_plain_text_by_default():
+    assert bot.app.parse_mode == ParseMode.DISABLED
+
+
+def test_usage_and_help_keep_their_placeholders():
+    msg = FakeMessage("/magnet")
+    asyncio.run(bot.add_magnet(None, msg))
+    assert msg.shown() == ["Usage: /magnet <magnet_link>"]
+    msg = FakeMessage("/help")
+    asyncio.run(bot.help_command(None, msg))
+    assert "/magnet <link>" in msg.shown()[0]
+
+
+def test_status_shows_names_verbatim(monkeypatch):
+    class Session:
+        def get(self, *a, **k):
+            r = FakeResponse(200, "")
+            r.json = lambda: [{"name": "Some__Show__S01 **x** <b>`y`", "progress": 0.5, "state": "downloading"}]
+            return r
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: Session())
+    msg = FakeMessage("/status")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["📥 Some__Show__S01 **x** <b>`y` — 50.0% (downloading)"]
+
+
+def test_status_handles_non_json_reply(monkeypatch):
+    class Session:
+        def get(self, *a, **k):
+            r = FakeResponse(200, "<html>")
+            r.json = lambda: (_ for _ in ()).throw(ValueError("no json"))
+            return r
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: Session())
+    msg = FakeMessage("/status")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["⚠️ qBittorrent sent an unexpected reply."]
+
+
+class _AddSession:
+    def __init__(self, body="Ok."):
+        self.body, self.posted = body, []
+
+    def post(self, url, data=None, **k):
+        self.posted.append(data)
+        return FakeResponse(200, self.body)
+
+
+def test_magnet_command_and_bare_link_are_queued(monkeypatch):
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    link = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Some__Name"
+    for text in ("/magnet " + link, "  " + link + "\n"):
+        msg = FakeMessage(text)
+        handler = bot.add_magnet if text.startswith("/") else bot.add_bare_magnet
+        asyncio.run(handler(None, msg))
+        assert msg.shown() == ["✅ Magnet added!"]
+    assert session.posted == [{"urls": link}, {"urls": link}]
+
+
+def test_bare_magnet_filter():
+    match = lambda text: bot._is_bare_magnet(None, None, SimpleNamespace(text=text))
+    assert match("magnet:?xt=urn:btih:abc") and match(" MAGNET:?xt=1")
+    assert not match("see magnet:?xt=1") and not match("magnets are cool") and not match(None)
+
+
+def test_magnet_rejected_by_qbittorrent_is_reported(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _AddSession("Fails."))
+    msg = FakeMessage("/magnet nonsense")
+    asyncio.run(bot.add_magnet(None, msg))
+    assert msg.shown() == ["❌ Failed to add magnet: qBittorrent rejected it (invalid or already added)"]
+
+
+def test_handlers_ignore_users_not_on_the_allowlist(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("must not reach SSH"))
+    prompt = SimpleNamespace(text="x\nrn-token:abc")
+    for handler, text in ((bot.add_magnet, "/magnet magnet:?xt=1"), (bot.add_bare_magnet, "magnet:?xt=1"),
+                          (bot.status, "/status"), (bot.help_command, "/help"), (bot.ping, "/ping"),
+                          (bot.on_rename_reply, "New name")):
+        msg = FakeMessage(text, user_id=999, reply_to=prompt)
+        asyncio.run(handler(None, msg))
+        assert msg.sent == []
+
+
+def test_rename_flow_shows_awkward_names_verbatim(monkeypatch):
+    old = "/media/Movies/it`s __old__ <1>.mkv"
+    commands = []
+
+    def fake_ssh(cmd):
+        commands.append(cmd)
+        return (0, old + "\n", "") if cmd.startswith("awk") else (0, "OK\n", "")
+
+    monkeypatch.setattr(bot, "_ssh_run", fake_ssh)
+
+    sent = []
+
+    class Client:
+        async def send_message(self, chat_id, text, parse_mode=None, **kwargs):
+            sent.append((chat_id, text, parse_mode))
+
+    class Callback:
+        data = "rn:tok123"
+        from_user = SimpleNamespace(id=111)
+        message = None  # button message no longer available
+
+        async def answer(self, *a, **k):
+            pass
+
+    asyncio.run(bot.on_rename_button(Client(), Callback()))
+    chat_id, prompt = sent[0][0], _rendered(sent[0][1], sent[0][2])
+    assert chat_id == 111
+    assert "it`s __old__ <1>.mkv" in prompt and prompt.endswith("rn-token:tok123")
+
+    msg = FakeMessage("A & B: __new__ <2>", reply_to=SimpleNamespace(text=prompt))
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.shown() == ["✅ Renamed to:\nA & B: __new__ <2>.mkv\n\nJellyfin will rescan shortly."]
+    assert "'/media/Movies/A & B: __new__ <2>.mkv'" in commands[-1]
+
+
+# --- RENAME_ROOTS ------------------------------------------------------------
+
+def test_path_allowed_without_roots_allows_everything(monkeypatch):
+    monkeypatch.setattr(bot, "RENAME_ROOTS", [])
+    assert bot._path_allowed("/anywhere/file.mkv")
+
+
+@pytest.mark.parametrize("path, allowed", [
+    ("/media/Movies/a.mkv", True),
+    ("/media/Movies/sub/dir/a.mkv", True),
+    ("/media/TV/a.mkv", True),
+    ("/media/Movies", False),            # the root itself
+    ("/media/Movies2/a.mkv", False),     # sibling sharing a prefix
+    ("/media/Movies/../../etc/passwd", False),
+    ("/media/Movies/../Movies/a.mkv", False),
+    ("/etc/passwd", False),
+    ("media/Movies/a.mkv", False),
+])
+def test_path_allowed_with_roots(monkeypatch, path, allowed):
+    monkeypatch.setattr(bot, "RENAME_ROOTS", ["/media/Movies", "/media/TV"])
+    assert bot._path_allowed(path) is allowed
+
+
+def test_do_rename_refuses_paths_outside_roots(monkeypatch):
+    monkeypatch.setattr(bot, "RENAME_ROOTS", ["/media/Movies"])
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("should not run"))
+    ok, reason = bot._do_rename("/home/user/.ssh/authorized_keys", "x")
+    assert not ok and "outside" in reason

@@ -1,5 +1,6 @@
 import os
 import io
+import html
 import shlex
 import base64
 import asyncio
@@ -9,6 +10,7 @@ import cloudscraper
 import paramiko
 from flask import Flask
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ForceReply
 from pyrogram.errors import FloodWait
 
@@ -56,6 +58,11 @@ RENAME_QUEUE = os.environ.get("RENAME_QUEUE", "/home/aswin/Movies/.rename_queue.
 # `ssh-keyscan` or found in known_hosts ("ssh-ed25519 AAAA...", with or without
 # a leading hostname). When set, the bot refuses to talk to any other server.
 SSH_HOST_KEY = os.environ.get("SSH_HOST_KEY", "").strip()
+# Optional: colon-separated list of directories on the server (like $PATH).
+# When set, only files inside one of them can be renamed.
+RENAME_ROOTS = [posixpath.normpath(p) for p in os.environ.get("RENAME_ROOTS", "").split(":") if p.strip()]
+if any(not p.startswith("/") for p in RENAME_ROOTS):
+    raise SystemExit("RENAME_ROOTS must be a colon-separated list of absolute paths")
 
 # Telegram bots can receive files up to 2 GB; real .torrent files are tiny.
 MAX_TORRENT_BYTES = 10 * 1024 * 1024
@@ -155,11 +162,24 @@ def _build_new_name(old_path, requested):
         return (None, "name too long")
     return (name, None)
 
+def _path_allowed(path):
+    """True when path may be renamed under the RENAME_ROOTS setting (if any)."""
+    if not RENAME_ROOTS:
+        return True
+    # No symlink resolution is possible from here; refusing ".." keeps the
+    # comparison below honest for plain paths.
+    if not path.startswith("/") or ".." in path.split("/"):
+        return False
+    norm = posixpath.normpath(path)
+    return any(norm.startswith(root.rstrip("/") + "/") for root in RENAME_ROOTS)
+
 def _do_rename(old_path, new_base):
     """Rename old_path's basename to new_base (extension preserved). Returns (ok, msg)."""
     old_path = old_path.strip()
     if not old_path or "\n" in old_path or "\x00" in old_path:
         return (False, "bad source path")
+    if not _path_allowed(old_path):
+        return (False, "that file is outside the folders this bot may rename in")
     new_base, problem = _build_new_name(old_path, new_base)
     if problem:
         return (False, problem)
@@ -178,7 +198,11 @@ def _do_rename(old_path, new_base):
         return (False, "source missing or target already exists")
     return (False, (err or out or "rename failed").strip()[:200])
 
-app = Client("torrent_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+# Plain text by default: Pyrogram would otherwise read Markdown/HTML out of
+# torrent names, file names and error text ("__", "**", "<...>") and silently
+# drop those characters. Messages that want formatting opt in explicitly.
+app = Client("torrent_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
+             parse_mode=ParseMode.DISABLED)
 server = Flask(__name__)
 
 # Cached session
@@ -283,7 +307,7 @@ def user_allowed(message):
 
 HELP_TEXT = (
     "🤖 tg-torrent\n\n"
-    "/magnet <link> — add a magnet link\n"
+    "/magnet <link> — add a magnet link (or just send the link)\n"
     "Send a .torrent file — add it to qBittorrent\n"
     "/status — list torrents with progress\n"
     "/ping — check the bot is alive\n"
@@ -300,14 +324,7 @@ async def ping(client, message):
     if not user_allowed(message): return
     await message.reply("🏓 Pong!")
 
-@app.on_message(filters.command("magnet") & filters.private)
-async def add_magnet(client, message):
-    if not user_allowed(message): return
-    if len(message.command) < 2:
-        await message.reply("Usage: /magnet <magnet_link>")
-        return
-    magnet = message.text.split(None, 1)[1]
-
+async def _queue_magnet(message, magnet):
     def _add():
         s = get_qb_session()
         if not s: return None
@@ -318,6 +335,24 @@ async def add_magnet(client, message):
         await message.reply("✅ Magnet added!")
     else:
         await message.reply(f"❌ Failed to add magnet: {_qb_failure_text(r)}")
+
+@app.on_message(filters.command("magnet") & filters.private)
+async def add_magnet(client, message):
+    if not user_allowed(message): return
+    if len(message.command) < 2:
+        await message.reply("Usage: /magnet <magnet_link>")
+        return
+    await _queue_magnet(message, message.text.split(None, 1)[1])
+
+def _is_bare_magnet(_, __, message):
+    return (message.text or "").lstrip().lower().startswith("magnet:?")
+
+# A magnet link pasted on its own, without the /magnet command. Replies are
+# left alone so a rename answer is never mistaken for a link.
+@app.on_message(filters.private & filters.text & ~filters.reply & filters.create(_is_bare_magnet))
+async def add_bare_magnet(client, message):
+    if not user_allowed(message): return
+    await _queue_magnet(message, message.text.strip())
 
 @app.on_message(filters.document & filters.private)
 async def handle_torrent(client, message):
@@ -394,11 +429,15 @@ async def on_rename_button(client, cq):
         return
     cur = posixpath.basename(path)
     await cq.answer()
+    # The button's message can be missing for very old messages; fall back to
+    # the user's private chat.
+    chat_id = cq.message.chat.id if cq.message else cq.from_user.id
     # ForceReply prompt carrying the token so the reply handler knows the target.
     await client.send_message(
-        cq.message.chat.id,
-        f"✏️ Current name:\n`{cur}`\n\nReply with the new name "
-        f"(extension optional).\n⁣rn-token:{token}",
+        chat_id,
+        f"✏️ Current name:\n<code>{html.escape(cur)}</code>\n\nReply with the new name "
+        f"(extension optional).\n⁣rn-token:{html.escape(token)}",
+        parse_mode=ParseMode.HTML,
         reply_markup=ForceReply(placeholder="Title (Year)"),
     )
 
@@ -417,7 +456,8 @@ async def on_rename_reply(client, message):
         return
     ok, msg = await asyncio.to_thread(_do_rename, path, new_name)
     if ok:
-        await message.reply(f"✅ Renamed to:\n`{msg}`\n\nJellyfin will rescan shortly.")
+        await message.reply(f"✅ Renamed to:\n<code>{html.escape(msg)}</code>\n\nJellyfin will rescan shortly.",
+                            parse_mode=ParseMode.HTML)
     else:
         await message.reply(f"❌ Rename failed: {msg}")
 

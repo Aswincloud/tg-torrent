@@ -4,7 +4,7 @@ A Telegram bot that lets you add torrents to your qBittorrent instance remotely 
 
 ## Features
 
-- `/magnet <link>` — add a magnet link to qBittorrent
+- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own)
 - Send a `.torrent` file directly — auto-uploaded
 - `/status` — list torrents with progress (unfinished downloads first)
 - `/ping` — health check
@@ -40,6 +40,7 @@ The Rename button (attached to notifications sent by the server's sort hook) ren
 | `SSH_HOST` / `SSH_PORT` / `SSH_USER` | SSH server, port (default `22`) and login user |
 | `SSH_KEY` | Private key contents (Ed25519 or RSA, PEM/OpenSSH format) |
 | `SSH_HOST_KEY` | **Recommended.** The server's public host key, e.g. `ssh-ed25519 AAAA...`. When set, the bot refuses to connect to a server presenting any other key; without it the server's identity is not verified and a warning is logged at startup |
+| `RENAME_ROOTS` | **Recommended.** Colon-separated list of directories (e.g. `/srv/media/Movies:/srv/media/TV`). When set, only files inside them can be renamed; without it any path found in the queue file is accepted |
 | `RENAME_QUEUE` | Path on the server of the token → file path queue written by the sort hook |
 
 Get the value for `SSH_HOST_KEY` from a machine that already trusts the server (`ssh-keygen -F your-ssh-host`) or on the server itself (`cat /etc/ssh/ssh_host_ed25519_key.pub`), and paste the `ssh-ed25519 AAAA...` part.
