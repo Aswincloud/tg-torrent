@@ -684,3 +684,49 @@ def test_rename_handlers_report_an_unreachable_server(monkeypatch):
     msg = FakeMessage("New name", reply_to=SimpleNamespace(text="x\nrn-token:tok123"))
     asyncio.run(bot.on_rename_reply(None, msg))
     assert msg.shown() == ["⚠️ Can't reach the media server: ssh error: timed out"]
+
+
+# --- SSH without SSH_HOST_KEY: trust on first use -----------------------------
+
+def test_without_pinned_key_first_host_key_is_remembered(monkeypatch, capsys):
+    def respond(channel):
+        channel.sendall(b"ok\n")
+        channel.send_exit_status(0)
+        channel.close()
+
+    real_key, other_key = _new_key(), _new_key()
+
+    server, port = _serve_exec(real_key, respond)
+    _point_bot_at(monkeypatch, port, None)
+    assert bot._ssh_run("true") == (0, "ok\n", "")
+    assert bot._ssh_host_key == real_key
+    # The accepted key is logged in the exact form SSH_HOST_KEY expects.
+    logged = capsys.readouterr().out
+    assert f"ssh-ed25519 {real_key.get_base64()}" in logged
+    assert bot._parse_host_key(logged.split("SSH_HOST_KEY to: ")[1]) == real_key
+
+    # Same server again: fine.
+    server, port = _serve_exec(real_key, respond)
+    monkeypatch.setattr(bot, "SSH_PORT", port)
+    assert bot._ssh_run("true") == (0, "ok\n", "")
+
+    # A different key later in the same process: refused before any command.
+    server, port = _serve_exec(other_key, respond)
+    monkeypatch.setattr(bot, "SSH_PORT", port)
+    rc, out, err = bot._ssh_run("true")
+    assert rc == 1 and err.startswith("ssh error") and server.command is None
+    assert bot._ssh_host_key == real_key
+
+
+def test_trust_first_policy_rejects_a_second_key():
+    policy = bot._TrustFirstKeyPolicy()
+    first, second = _new_key(), _new_key()
+    saved = bot._ssh_host_key
+    try:
+        bot._ssh_host_key = None
+        policy.missing_host_key(None, "host", first)
+        policy.missing_host_key(None, "host", first)
+        with pytest.raises(paramiko.BadHostKeyException):
+            policy.missing_host_key(None, "host", second)
+    finally:
+        bot._ssh_host_key = saved

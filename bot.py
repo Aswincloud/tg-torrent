@@ -99,21 +99,45 @@ _ssh_host_key = _parse_host_key(SSH_HOST_KEY) if SSH_HOST_KEY else None
 if SSH_HOST_KEY and _ssh_host_key is None:
     raise SystemExit("SSH_HOST_KEY is set but could not be parsed; expected e.g. 'ssh-ed25519 AAAA...'")
 if SSH_KEY and _ssh_host_key is None:
-    print("WARNING: SSH_HOST_KEY is not set; the SSH server's identity is not verified. "
-          "Set it to the server's public host key (see README).")
+    print("WARNING: SSH_HOST_KEY is not set; the SSH server's identity cannot be verified "
+          "on the first connection. Set it to the server's public host key (see README).")
+
+class _TrustFirstKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """Fallback when SSH_HOST_KEY is not configured: trust on first use.
+
+    The first key the server presents is remembered for the life of the
+    process and every later connection must present the same one. This is
+    weaker than SSH_HOST_KEY (the first connection is taken on faith, and the
+    memory is lost on restart), so the key is logged for the owner to check
+    and pin.
+    """
+    def missing_host_key(self, client, hostname, key):
+        global _ssh_host_key
+        with _ssh_trust_lock:
+            if _ssh_host_key is None:
+                _ssh_host_key = key
+                print("SSH host key accepted on first connection (not verified). Check it matches "
+                      f"the server, then set SSH_HOST_KEY to: {key.get_name()} {key.get_base64()}")
+                return
+            if _ssh_host_key == key:
+                return
+            expected = _ssh_host_key
+        # Another connection pinned a different key in the meantime.
+        raise paramiko.BadHostKeyException(hostname, key, expected)
+
+_ssh_trust_lock = threading.Lock()
 
 def _ssh_client():
-    """Build an SSH client that only trusts SSH_HOST_KEY when one is configured."""
+    """Build an SSH client that only trusts the known host key, if there is one."""
     cli = paramiko.SSHClient()
-    if _ssh_host_key is not None:
+    known = _ssh_host_key
+    if known is not None:
         # Same name paramiko looks up on connect: "host" or "[host]:port".
         name = SSH_HOST if SSH_PORT == 22 else f"[{SSH_HOST}]:{SSH_PORT}"
-        cli.get_host_keys().add(name, _ssh_host_key.get_name(), _ssh_host_key)
+        cli.get_host_keys().add(name, known.get_name(), known)
         cli.set_missing_host_key_policy(paramiko.RejectPolicy())
     else:
-        # Legacy behaviour, kept so existing deployments keep working until
-        # SSH_HOST_KEY is configured.
-        cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        cli.set_missing_host_key_policy(_TrustFirstKeyPolicy())
     return cli
 
 def _ssh_run(cmd):
