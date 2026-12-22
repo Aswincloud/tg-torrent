@@ -4,10 +4,12 @@ A Telegram bot that lets you add torrents to your qBittorrent instance remotely 
 
 ## Features
 
-- `/magnet <link>` — add a magnet link to qBittorrent
+- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own)
 - Send a `.torrent` file directly — auto-uploaded
-- `/status` — view active downloads with progress
+- `/status` — list torrents with progress (unfinished downloads first)
 - `/ping` — health check
+- `/help` — list the commands
+- Rename button — rename a finished, sorted media file on the server over SSH (optional, see below)
 - User allowlist to restrict access
 
 ## Deployment
@@ -28,6 +30,20 @@ Deployed on [Koyeb](https://koyeb.com) as a containerized service using Docker.
 | `CHAT_ID` | Primary chat/user ID |
 | `CF_ACCESS_CLIENT_ID` | Cloudflare Access service-token ID, when the WebUI is behind Cloudflare Access |
 | `CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service-token secret (pair of the above) |
+
+#### Rename over SSH (optional)
+
+The Rename button (attached to notifications sent by the server's sort hook) renames a media file on the server over SSH. It is only active when `SSH_KEY` is set.
+
+| Variable | Description |
+|----------|-------------|
+| `SSH_HOST` / `SSH_PORT` / `SSH_USER` | SSH server, port (default `22`) and login user |
+| `SSH_KEY` | Private key contents (Ed25519 or RSA, PEM/OpenSSH format) |
+| `SSH_HOST_KEY` | **Recommended.** The server's public host key, e.g. `ssh-ed25519 AAAA...`. When set, the bot refuses to connect to a server presenting any other key. Without it the bot trusts whatever key it sees on its first connection after each start (and only that key until it restarts), and logs that key so you can check it and pin it here |
+| `RENAME_ROOTS` | **Recommended.** Colon-separated list of directories (e.g. `/srv/media/Movies:/srv/media/TV`). When set, only files inside them can be renamed; without it any path found in the queue file is accepted |
+| `RENAME_QUEUE` | Path on the server of the token → file path queue written by the sort hook |
+
+The bot logs the key it saw (`... set SSH_HOST_KEY to: ssh-ed25519 AAAA...`) the first time the rename feature is used; compare it with the server's real key before pinning it. You can also get the value for `SSH_HOST_KEY` from a machine that already trusts the server (`ssh-keygen -F your-ssh-host`) or on the server itself (`cat /etc/ssh/ssh_host_ed25519_key.pub`), and paste the `ssh-ed25519 AAAA...` part.
 
 ### Run with Docker
 
@@ -50,4 +66,14 @@ docker run -d \
 - [Pyrogram](https://pyrogram.org) — Telegram MTProto client
 - [Flask](https://flask.palletsprojects.com) — lightweight HTTP server for health checks
 - [cloudscraper](https://github.com/VeNoMouS/cloudscraper) — qBittorrent session management
-- Python 3.9
+- [Paramiko](https://www.paramiko.org) — SSH for the rename feature
+- Python 3.11
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests import `bot.py` with dummy credentials and never contact Telegram or qBittorrent.
