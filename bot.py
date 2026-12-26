@@ -143,17 +143,33 @@ def _ssh_client():
         cli.set_missing_host_key_policy(_TrustFirstKeyPolicy())
     return cli
 
-def _ssh_run(cmd):
-    """Run a command over SSH as SSH_USER, return (rc, stdout, stderr)."""
-    if not SSH_KEY:
-        return (1, "", "SSH_KEY not configured")
-    key = None
-    for loader in (paramiko.Ed25519Key, paramiko.RSAKey):
+def _normalise_private_key(text):
+    """Undo what env-var editors commonly do to a multi-line private key.
+
+    Some dashboards store the key on one line with literal "\\n" between the
+    lines, or strip the final newline; both make an otherwise valid key
+    unreadable.
+    """
+    text = text.strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\r", "").replace("\\n", "\n")
+    return text.replace("\r\n", "\n") + "\n" if text else ""
+
+def _load_private_key(text):
+    """Parse SSH_KEY (Ed25519, RSA or ECDSA). Returns None when it is unusable."""
+    text = _normalise_private_key(text)
+    for loader in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
         try:
-            key = loader.from_private_key(io.StringIO(SSH_KEY))
-            break
+            return loader.from_private_key(io.StringIO(text))
         except Exception:
             continue
+    return None
+
+def _ssh_run(cmd):
+    """Run a command over SSH as SSH_USER, return (rc, stdout, stderr)."""
+    if not SSH_KEY.strip():
+        return (1, "", "SSH_KEY not configured")
+    key = _load_private_key(SSH_KEY)
     if key is None:
         return (1, "", "could not parse SSH_KEY")
     cli = _ssh_client()
@@ -457,11 +473,40 @@ async def ping(client, message):
     if not user_allowed(message): return
     await message.reply("🏓 Pong!")
 
-async def _queue_magnet(message, magnet):
+def _parse_links(text):
+    """Split what a user sent into links for qBittorrent, one per line.
+
+    Returns (links, None), or (None, bad_line) for the first line that is not
+    a magnet link, an http(s) link to a .torrent file, or a bare info hash.
+    Newer qBittorrent versions answer "Ok." to anything, so without this
+    check a typo would be reported as added.
+    """
+    links = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        is_hash = len(line) == 40 and all(c in "0123456789abcdef" for c in low)
+        if not (low.startswith(("magnet:?", "http://", "https://")) or is_hash):
+            return (None, line)
+        links.append(line)
+    return (links, None)
+
+async def _queue_magnet(message, text):
+    links, bad = _parse_links(text)
+    if bad is not None:
+        shown = bad if len(bad) <= 60 else bad[:60] + "…"
+        await message.reply(f"⚠️ That doesn't look like a magnet link: {shown}\n"
+                            "Links start with magnet:? (one per line for several).")
+        return
+    if not links:
+        await message.reply("Usage: /magnet <magnet_link>")
+        return
     r = await asyncio.to_thread(_qb_request, "POST", "/api/v2/torrents/add",
-                                data={"urls": magnet}, timeout=30)
+                                data={"urls": "\n".join(links)}, timeout=30)
     if _qb_add_ok(r):
-        await message.reply("✅ Magnet added!")
+        await message.reply("✅ Magnet added!" if len(links) == 1 else f"✅ {len(links)} links added!")
     else:
         await message.reply(f"❌ Failed to add magnet: {_qb_failure_text(r)}")
 
@@ -539,21 +584,35 @@ from pyrogram import filters as _filters
 def _user_id_allowed(uid):
     return uid in ALLOWED_USERS
 
+async def _answer(cq, text=None):
+    """Answer a button press without letting a failure stop the handler.
+
+    Telegram only accepts an answer for a short while; when the SSH lookup
+    was slow the answer is rejected, and that must not swallow what follows.
+    """
+    try:
+        if text is None:
+            await cq.answer()
+        else:
+            await cq.answer(text, show_alert=True)
+    except Exception as e:
+        print(f"could not answer callback query: {type(e).__name__}")
+
 @app.on_callback_query(_filters.regex(r"^rn:"))
 async def on_rename_button(client, cq):
     if not _user_id_allowed(cq.from_user.id):
-        await cq.answer("Not allowed", show_alert=True); return
+        await _answer(cq, "Not allowed"); return
     token = cq.data.split(":", 1)[1]
     try:
         path = await asyncio.to_thread(_lookup_path, token)
     except ServerUnavailable as e:
-        await cq.answer(f"Can't reach the media server: {e}", show_alert=True)
+        await _answer(cq, f"Can't reach the media server: {e}")
         return
     if not path:
-        await cq.answer("File not found (already renamed or removed).", show_alert=True)
+        await _answer(cq, "File not found (already renamed or removed).")
         return
     cur = posixpath.basename(path)
-    await cq.answer()
+    await _answer(cq)
     # The button's message can be missing for very old messages; fall back to
     # the user's private chat.
     chat_id = cq.message.chat.id if cq.message else cq.from_user.id

@@ -382,7 +382,7 @@ def test_bare_magnet_filter():
 
 def test_magnet_rejected_by_qbittorrent_is_reported(monkeypatch):
     monkeypatch.setattr(bot, "get_qb_session", lambda: _AddSession("Fails."))
-    msg = FakeMessage("/magnet nonsense")
+    msg = FakeMessage("/magnet magnet:?xt=urn:btih:" + "a" * 40)
     asyncio.run(bot.add_magnet(None, msg))
     assert msg.shown() == ["❌ Failed to add magnet: qBittorrent rejected it (invalid or already added)"]
 
@@ -878,3 +878,88 @@ def test_ssh_port_must_be_a_number():
                        capture_output=True, text=True, cwd=root)
     assert r.returncode != 0
     assert r.stderr.strip().splitlines()[-1] == "SSH_PORT must be a number"
+
+
+# --- link validation -----------------------------------------------------------
+
+def test_parse_links():
+    magnet = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Name With Spaces"
+    assert bot._parse_links(magnet) == ([magnet], None)
+    assert bot._parse_links(f"  {magnet} \n\n MAGNET:?xt=1\r\nhttps://example.org/a.torrent\n" + "AB" * 20) == (
+        [magnet, "MAGNET:?xt=1", "https://example.org/a.torrent", "AB" * 20], None)
+    assert bot._parse_links("nonsense") == (None, "nonsense")
+    assert bot._parse_links(magnet + "\nfile:///etc/passwd") == (None, "file:///etc/passwd")
+    assert bot._parse_links("g" * 40) == (None, "g" * 40)
+    assert bot._parse_links(" \n ") == ([], None)
+    assert bot._parse_links(None) == ([], None)
+
+
+def test_text_that_is_not_a_link_never_reaches_qbittorrent(monkeypatch):
+    # Newer qBittorrent versions answer "Ok." to anything, which used to be
+    # reported as "Magnet added!".
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    msg = FakeMessage("/magnet __not__ a <link> " + "x" * 100)
+    asyncio.run(bot.add_magnet(None, msg))
+    (reply,) = msg.shown()
+    assert reply.startswith("⚠️ That doesn't look like a magnet link: __not__ a <link> x")
+    assert len(reply) < 200
+
+
+def test_several_links_are_added_in_one_request(monkeypatch):
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    a, b = "magnet:?xt=urn:btih:" + "a" * 40, "magnet:?xt=urn:btih:" + "b" * 40
+    msg = FakeMessage(f"{a}\n{b}\n")
+    asyncio.run(bot.add_bare_magnet(None, msg))
+    assert msg.shown() == ["✅ 2 links added!"]
+    assert session.posted == [{"urls": f"{a}\n{b}"}]
+
+
+# --- SSH_KEY formats -------------------------------------------------------------
+
+def _pem_of(key):
+    import io
+    buf = io.StringIO()
+    key.write_private_key(buf)
+    return buf.getvalue()
+
+
+def test_load_private_key_accepts_ecdsa_and_mangled_env_values():
+    ecdsa = paramiko.ECDSAKey.generate()
+    assert bot._load_private_key(_pem_of(ecdsa)) == ecdsa
+    ed = _private_pem()
+    expected = bot._load_private_key(ed)
+    assert isinstance(expected, paramiko.Ed25519Key)
+    # One line with literal "\n", CRLF line ends, and a stripped final newline.
+    for mangled in (ed.replace("\n", "\\n"), ed.replace("\n", "\r\n"), "  " + ed.strip()):
+        assert bot._load_private_key(mangled) == expected
+    assert bot._load_private_key("not a key") is None
+    assert bot._load_private_key("") is None
+
+
+def test_blank_ssh_key_counts_as_not_configured(monkeypatch):
+    monkeypatch.setattr(bot, "SSH_KEY", " \n")
+    assert bot._ssh_run("true") == (1, "", "SSH_KEY not configured")
+
+
+# --- button answers that Telegram no longer accepts -----------------------------
+
+def test_rename_prompt_is_still_sent_when_the_button_answer_expired(monkeypatch, capsys):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (0, "/m/old.mkv\n", ""))
+    sent = []
+
+    class Client:
+        async def send_message(self, chat_id, text, **kwargs):
+            sent.append((chat_id, text))
+
+    class Callback:
+        data = "rn:tok123"
+        from_user = SimpleNamespace(id=111)
+        message = None
+
+        async def answer(self, *a, **k):
+            raise RuntimeError("QUERY_ID_INVALID")
+
+    asyncio.run(bot.on_rename_button(Client(), Callback()))
+    assert len(sent) == 1 and sent[0][0] == 111 and "old.mkv" in sent[0][1]
+    assert "could not answer callback query: RuntimeError" in capsys.readouterr().out

@@ -4,7 +4,7 @@ A Telegram bot that lets you add torrents to your qBittorrent instance remotely 
 
 ## Features
 
-- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own)
+- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own; several links, one per line, are added together)
 - Send a `.torrent` file directly — auto-uploaded
 - `/status` — list torrents with progress (unfinished downloads first), plus speed and time left for active downloads
 - `/ping` — health check
@@ -38,7 +38,7 @@ The Rename button (attached to notifications sent by the server's sort hook) ren
 | Variable | Description |
 |----------|-------------|
 | `SSH_HOST` / `SSH_PORT` / `SSH_USER` | SSH server, port (default `22`) and login user |
-| `SSH_KEY` | Private key contents (Ed25519 or RSA, PEM/OpenSSH format) |
+| `SSH_KEY` | Private key contents (Ed25519, RSA or ECDSA, PEM/OpenSSH format). A key pasted as one line with literal `\n` between its lines is accepted too |
 | `SSH_HOST_KEY` | **Recommended.** The server's public host key, e.g. `ssh-ed25519 AAAA...`. When set, the bot refuses to connect to a server presenting any other key. Without it the bot trusts whatever key it sees on its first connection after each start (and only that key until it restarts), and logs that key so you can check it and pin it here |
 | `RENAME_ROOTS` | **Recommended.** Colon-separated list of directories (e.g. `/srv/media/Movies:/srv/media/TV`). When set, only files inside them can be renamed; without it any path found in the queue file is accepted |
 | `RENAME_QUEUE` | Path on the server of the token → file path queue written by the sort hook. Tab-separated `token<TAB>path` lines; after a rename the bot appends a line with the file's new path, and the last line for a token wins |
