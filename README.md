@@ -6,10 +6,10 @@ A Telegram bot that lets you add torrents to your qBittorrent instance remotely 
 
 - `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own)
 - Send a `.torrent` file directly — auto-uploaded
-- `/status` — list torrents with progress (unfinished downloads first)
+- `/status` — list torrents with progress (unfinished downloads first), plus speed and time left for active downloads
 - `/ping` — health check
 - `/help` — list the commands
-- Rename button — rename a finished, sorted media file on the server over SSH (optional, see below)
+- Rename button — rename a finished, sorted media file on the server over SSH (optional, see below); the same button keeps working after a rename, so a typo can be fixed
 - User allowlist to restrict access
 
 ## Deployment
@@ -27,7 +27,7 @@ Deployed on [Koyeb](https://koyeb.com) as a containerized service using Docker.
 | `QB_USERNAME` | qBittorrent username |
 | `QB_PASSWORD` | qBittorrent password |
 | `ALLOWED_USERS` | **Required.** Comma-separated Telegram user IDs allowed to use the bot; the bot refuses to start without it |
-| `CHAT_ID` | Primary chat/user ID |
+| `CHAT_ID` | Primary chat/user ID (not read by `bot.py` itself) |
 | `CF_ACCESS_CLIENT_ID` | Cloudflare Access service-token ID, when the WebUI is behind Cloudflare Access |
 | `CF_ACCESS_CLIENT_SECRET` | Cloudflare Access service-token secret (pair of the above) |
 
@@ -41,7 +41,7 @@ The Rename button (attached to notifications sent by the server's sort hook) ren
 | `SSH_KEY` | Private key contents (Ed25519 or RSA, PEM/OpenSSH format) |
 | `SSH_HOST_KEY` | **Recommended.** The server's public host key, e.g. `ssh-ed25519 AAAA...`. When set, the bot refuses to connect to a server presenting any other key. Without it the bot trusts whatever key it sees on its first connection after each start (and only that key until it restarts), and logs that key so you can check it and pin it here |
 | `RENAME_ROOTS` | **Recommended.** Colon-separated list of directories (e.g. `/srv/media/Movies:/srv/media/TV`). When set, only files inside them can be renamed; without it any path found in the queue file is accepted |
-| `RENAME_QUEUE` | Path on the server of the token → file path queue written by the sort hook |
+| `RENAME_QUEUE` | Path on the server of the token → file path queue written by the sort hook. Tab-separated `token<TAB>path` lines; after a rename the bot appends a line with the file's new path, and the last line for a token wins |
 
 The bot logs the key it saw (`... set SSH_HOST_KEY to: ssh-ed25519 AAAA...`) the first time the rename feature is used; compare it with the server's real key before pinning it. You can also get the value for `SSH_HOST_KEY` from a machine that already trusts the server (`ssh-keygen -F your-ssh-host`) or on the server itself (`cat /etc/ssh/ssh_host_ed25519_key.pub`), and paste the `ssh-ed25519 AAAA...` part.
 
