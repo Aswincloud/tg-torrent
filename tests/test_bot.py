@@ -85,7 +85,8 @@ def test_do_rename_quotes_paths(monkeypatch):
         "test -e '/media/It'\"'\"'s here/old.mkv' "
         "&& ! test -e '/media/It'\"'\"'s here/new; rm -rf $HOME `id`.mkv' "
         "&& mv -n -- '/media/It'\"'\"'s here/old.mkv' "
-        "'/media/It'\"'\"'s here/new; rm -rf $HOME `id`.mkv' && echo OK"
+        "'/media/It'\"'\"'s here/new; rm -rf $HOME `id`.mkv' "
+        "&& ! test -e '/media/It'\"'\"'s here/old.mkv' && echo OK"
     ]
 
 
@@ -381,7 +382,7 @@ def test_bare_magnet_filter():
 
 def test_magnet_rejected_by_qbittorrent_is_reported(monkeypatch):
     monkeypatch.setattr(bot, "get_qb_session", lambda: _AddSession("Fails."))
-    msg = FakeMessage("/magnet nonsense")
+    msg = FakeMessage("/magnet magnet:?xt=urn:btih:" + "a" * 40)
     asyncio.run(bot.add_magnet(None, msg))
     assert msg.shown() == ["❌ Failed to add magnet: qBittorrent rejected it (invalid or already added)"]
 
@@ -730,3 +731,235 @@ def test_trust_first_policy_rejects_a_second_key():
             policy.missing_host_key(None, "host", second)
     finally:
         bot._ssh_host_key = saved
+
+
+# --- rename commands run for real (in a local shell instead of over SSH) --------
+
+def _local_shell(cmd):
+    import subprocess
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+    return (r.returncode, r.stdout, r.stderr)
+
+
+@pytest.fixture
+def media(monkeypatch, tmp_path):
+    """A media folder with one queued file; the bot's commands run in a local shell."""
+    movie = tmp_path / "Movies" / "old name.mkv"
+    movie.parent.mkdir()
+    movie.write_text("x")
+    queue = tmp_path / "queue's file.tsv"
+    queue.write_text(f"other1\t/somewhere/else.mkv\ntok123\t{movie}\n")
+    monkeypatch.setattr(bot, "RENAME_QUEUE", str(queue))
+    monkeypatch.setattr(bot, "_ssh_run", _local_shell)
+    return movie.parent
+
+
+def test_file_can_be_renamed_again_from_the_same_button(media):
+    path = bot._lookup_path("tok123")
+    assert path == str(media / "old name.mkv")
+    assert bot._do_rename(path, "Haet (1995)", "tok123") == (True, "Haet (1995).mkv")
+
+    # The token now leads to the renamed file, so the typo can be fixed.
+    path = bot._lookup_path("tok123")
+    assert path == str(media / "Haet (1995).mkv")
+    awkward = "It's $HOME `Heat` (1995)"
+    assert bot._do_rename(path, awkward, "tok123") == (True, awkward + ".mkv")
+    assert bot._lookup_path("tok123") == str(media / (awkward + ".mkv"))
+    assert sorted(p.name for p in media.iterdir()) == [awkward + ".mkv"]
+    # Other tokens are untouched.
+    assert bot._lookup_path("other1") == "/somewhere/else.mkv"
+    assert bot._lookup_path("nosuch") is None
+
+
+def test_rename_never_overwrites_and_reports_a_missing_source(media):
+    (media / "taken.mkv").write_text("keep me")
+    old = str(media / "old name.mkv")
+    assert bot._do_rename(old, "taken", "tok123") == (False, "source missing or target already exists")
+    assert (media / "taken.mkv").read_text() == "keep me"
+    assert bot._lookup_path("tok123") == old  # nothing recorded for a failed rename
+    assert bot._do_rename(str(media / "gone.mkv"), "new", "tok123") == (
+        False, "source missing or target already exists")
+
+
+def test_rename_succeeds_even_when_the_queue_cannot_be_updated(media, monkeypatch):
+    monkeypatch.setattr(bot, "RENAME_QUEUE", str(media / "no such dir" / "queue.tsv"))
+    assert bot._do_rename(str(media / "old name.mkv"), "new", "tok123") == (True, "new.mkv")
+    assert (media / "new.mkv").exists()
+
+
+def test_do_rename_only_records_clean_tokens(monkeypatch):
+    seen = []
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (seen.append(cmd), (0, "OK\n", ""))[1])
+    assert bot._do_rename("/m/old.mkv", "new") == (True, "new.mkv")
+    assert bot._do_rename("/m/old.mkv", "new", "';!") == (True, "new.mkv")
+    assert all(">>" not in cmd for cmd in seen)
+    assert bot._do_rename("/m/old.mkv", "new", "ab'1;") == (True, "new.mkv")
+    assert seen[-1].endswith(
+        "&& printf '%s\\t%s\\n' ab1 /m/new.mkv >> " + bot.shlex.quote(bot.RENAME_QUEUE) + " 2>/dev/null")
+
+
+def test_rename_reply_reads_the_token_after_an_awkward_file_name(monkeypatch):
+    looked_up = []
+    monkeypatch.setattr(bot, "_lookup_path", lambda token: looked_up.append(token))
+    prompt = ("✏️ Current name:\nrn-token:evil.mkv\n\nReply with the new name "
+              "(extension optional).\n⁣rn-token:tok123")
+    msg = FakeMessage("New", reply_to=SimpleNamespace(text=prompt))
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert looked_up == ["tok123"]
+
+
+# --- /status details ----------------------------------------------------------
+
+@pytest.mark.parametrize("seconds, expected", [
+    (45, "45s"), (60, "1m"), (3599, "59m"), (3 * 3600 + 5 * 60, "3h 05m"),
+    (2 * 86400 + 4 * 3600 + 59, "2d 4h"),
+    (0, ""), (-1, ""), (8640000, ""), (None, ""), ("soon", ""), (float("nan"), ""),
+])
+def test_format_eta(seconds, expected):
+    assert bot._format_eta(seconds) == expected
+
+
+@pytest.mark.parametrize("speed, expected", [
+    (512, "512 B/s"), (1536, "1.5 KB/s"), (5 * 1024 * 1024, "5.0 MB/s"), (3 * 1024 ** 3, "3.0 GB/s"),
+])
+def test_format_speed(speed, expected):
+    assert bot._format_speed(speed) == expected
+
+
+def test_format_status_shows_speed_and_eta_for_active_downloads():
+    out = bot._format_status([
+        {"name": "active", "progress": 0.25, "state": "downloading", "dlspeed": 2 * 1024 * 1024, "eta": 600},
+        {"name": "no eta", "progress": 0.5, "state": "downloading", "dlspeed": 100, "eta": 8640000},
+        {"name": "stalled", "progress": 0.5, "state": "stalledDL", "dlspeed": 0, "eta": 8640000},
+        {"name": "seeding", "progress": 1, "state": "uploading", "dlspeed": 50, "eta": 10},
+    ]).splitlines()
+    assert out == [
+        "📥 active — 25.0% (downloading) · 2.0 MB/s · ETA 10m",
+        "📥 no eta — 50.0% (downloading) · 100 B/s",
+        "📥 stalled — 50.0% (stalledDL)",
+        "✅ seeding — 100.0% (uploading)",
+    ]
+
+
+def test_format_status_survives_odd_entries():
+    out = bot._format_status([None, "x", {"name": "a", "added_on": "yesterday", "dlspeed": "fast"}, {"added_on": None}])
+    assert out.splitlines() == ["📥 a — 0.0% (unknown)", "📥 ? — 0.0% (unknown)"]
+    assert bot._format_status([None, 3]) == "📭 No torrents in qBittorrent."
+
+
+# --- messages the bot does not understand ---------------------------------------
+
+def test_unrecognised_text_gets_a_hint_but_only_for_allowed_users():
+    msg = FakeMessage("hello there")
+    asyncio.run(bot.unrecognised(None, msg))
+    assert "/help" in msg.shown()[0]
+    msg = FakeMessage("hello there", user_id=999)
+    asyncio.run(bot.unrecognised(None, msg))
+    assert msg.sent == []
+
+
+def test_unrecognised_handler_is_registered_last():
+    # Pyrogram runs only the first matching handler of a group, so the
+    # catch-all must come after every specific one.
+    # Registration is queued on the dispatcher's loop; let it happen.
+    bot.app.dispatcher.loop.run_until_complete(asyncio.sleep(0))
+    handlers = [h.callback for group in bot.app.dispatcher.groups.values() for h in group
+                if type(h).__name__ == "MessageHandler"]
+    assert handlers[-1] is bot.unrecognised
+    assert bot.on_rename_reply in handlers and bot.add_bare_magnet in handlers
+
+
+def test_ssh_port_must_be_a_number():
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, "-c", "import bot"], env=dict(os.environ, SSH_PORT="twenty-two"),
+                       capture_output=True, text=True, cwd=root)
+    assert r.returncode != 0
+    assert r.stderr.strip().splitlines()[-1] == "SSH_PORT must be a number"
+
+
+# --- link validation -----------------------------------------------------------
+
+def test_parse_links():
+    magnet = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=Name With Spaces"
+    assert bot._parse_links(magnet) == ([magnet], None)
+    assert bot._parse_links(f"  {magnet} \n\n MAGNET:?xt=1\r\nhttps://example.org/a.torrent\n" + "AB" * 20) == (
+        [magnet, "MAGNET:?xt=1", "https://example.org/a.torrent", "AB" * 20], None)
+    assert bot._parse_links("nonsense") == (None, "nonsense")
+    assert bot._parse_links(magnet + "\nfile:///etc/passwd") == (None, "file:///etc/passwd")
+    assert bot._parse_links("g" * 40) == (None, "g" * 40)
+    assert bot._parse_links(" \n ") == ([], None)
+    assert bot._parse_links(None) == ([], None)
+
+
+def test_text_that_is_not_a_link_never_reaches_qbittorrent(monkeypatch):
+    # Newer qBittorrent versions answer "Ok." to anything, which used to be
+    # reported as "Magnet added!".
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    msg = FakeMessage("/magnet __not__ a <link> " + "x" * 100)
+    asyncio.run(bot.add_magnet(None, msg))
+    (reply,) = msg.shown()
+    assert reply.startswith("⚠️ That doesn't look like a magnet link: __not__ a <link> x")
+    assert len(reply) < 200
+
+
+def test_several_links_are_added_in_one_request(monkeypatch):
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    a, b = "magnet:?xt=urn:btih:" + "a" * 40, "magnet:?xt=urn:btih:" + "b" * 40
+    msg = FakeMessage(f"{a}\n{b}\n")
+    asyncio.run(bot.add_bare_magnet(None, msg))
+    assert msg.shown() == ["✅ 2 links added!"]
+    assert session.posted == [{"urls": f"{a}\n{b}"}]
+
+
+# --- SSH_KEY formats -------------------------------------------------------------
+
+def _pem_of(key):
+    import io
+    buf = io.StringIO()
+    key.write_private_key(buf)
+    return buf.getvalue()
+
+
+def test_load_private_key_accepts_ecdsa_and_mangled_env_values():
+    ecdsa = paramiko.ECDSAKey.generate()
+    assert bot._load_private_key(_pem_of(ecdsa)) == ecdsa
+    ed = _private_pem()
+    expected = bot._load_private_key(ed)
+    assert isinstance(expected, paramiko.Ed25519Key)
+    # One line with literal "\n", CRLF line ends, and a stripped final newline.
+    for mangled in (ed.replace("\n", "\\n"), ed.replace("\n", "\r\n"), "  " + ed.strip()):
+        assert bot._load_private_key(mangled) == expected
+    assert bot._load_private_key("not a key") is None
+    assert bot._load_private_key("") is None
+
+
+def test_blank_ssh_key_counts_as_not_configured(monkeypatch):
+    monkeypatch.setattr(bot, "SSH_KEY", " \n")
+    assert bot._ssh_run("true") == (1, "", "SSH_KEY not configured")
+
+
+# --- button answers that Telegram no longer accepts -----------------------------
+
+def test_rename_prompt_is_still_sent_when_the_button_answer_expired(monkeypatch, capsys):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: (0, "/m/old.mkv\n", ""))
+    sent = []
+
+    class Client:
+        async def send_message(self, chat_id, text, **kwargs):
+            sent.append((chat_id, text))
+
+    class Callback:
+        data = "rn:tok123"
+        from_user = SimpleNamespace(id=111)
+        message = None
+
+        async def answer(self, *a, **k):
+            raise RuntimeError("QUERY_ID_INVALID")
+
+    asyncio.run(bot.on_rename_button(Client(), Callback()))
+    assert len(sent) == 1 and sent[0][0] == 111 and "old.mkv" in sent[0][1]
+    assert "could not answer callback query: RuntimeError" in capsys.readouterr().out

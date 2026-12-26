@@ -60,7 +60,10 @@ if CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET and not QB_URL.lower().starts
 
 # --- SSH (for renaming sorted media files on the home server) ---------------
 SSH_HOST = os.environ.get("SSH_HOST", "ssh.aswincloud.com")
-SSH_PORT = int(os.environ.get("SSH_PORT", "22"))
+try:
+    SSH_PORT = int(os.environ.get("SSH_PORT", "").strip() or "22")
+except ValueError:
+    raise SystemExit("SSH_PORT must be a number")
 SSH_USER = os.environ.get("SSH_USER", "aswin")
 SSH_KEY = os.environ.get("SSH_KEY", "")          # private key contents (PEM/OpenSSH)
 # Token->path queue file on the server (written by the qBittorrent sort hook),
@@ -140,17 +143,33 @@ def _ssh_client():
         cli.set_missing_host_key_policy(_TrustFirstKeyPolicy())
     return cli
 
-def _ssh_run(cmd):
-    """Run a command over SSH as SSH_USER, return (rc, stdout, stderr)."""
-    if not SSH_KEY:
-        return (1, "", "SSH_KEY not configured")
-    key = None
-    for loader in (paramiko.Ed25519Key, paramiko.RSAKey):
+def _normalise_private_key(text):
+    """Undo what env-var editors commonly do to a multi-line private key.
+
+    Some dashboards store the key on one line with literal "\\n" between the
+    lines, or strip the final newline; both make an otherwise valid key
+    unreadable.
+    """
+    text = text.strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\r", "").replace("\\n", "\n")
+    return text.replace("\r\n", "\n") + "\n" if text else ""
+
+def _load_private_key(text):
+    """Parse SSH_KEY (Ed25519, RSA or ECDSA). Returns None when it is unusable."""
+    text = _normalise_private_key(text)
+    for loader in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
         try:
-            key = loader.from_private_key(io.StringIO(SSH_KEY))
-            break
+            return loader.from_private_key(io.StringIO(text))
         except Exception:
             continue
+    return None
+
+def _ssh_run(cmd):
+    """Run a command over SSH as SSH_USER, return (rc, stdout, stderr)."""
+    if not SSH_KEY.strip():
+        return (1, "", "SSH_KEY not configured")
+    key = _load_private_key(SSH_KEY)
     if key is None:
         return (1, "", "could not parse SSH_KEY")
     cli = _ssh_client()
@@ -174,17 +193,24 @@ def _ssh_run(cmd):
 class ServerUnavailable(Exception):
     """The media server could not be asked (SSH not configured or failing)."""
 
+def _safe_token(token):
+    """Keep only the characters a rename token may contain (ASCII letters and digits)."""
+    return "".join(c for c in token if c.isascii() and c.isalnum())
+
 def _lookup_path(token):
     """Resolve a short token to its real file path via the server queue file.
 
     Returns None when the token is unknown; raises ServerUnavailable when the
     server could not be asked at all, so the two are not confused.
     """
-    safe = "".join(c for c in token if c.isascii() and c.isalnum())  # token is alnum only
+    safe = _safe_token(token)
     if not safe:
         return None
+    # The last line for a token wins: _do_rename appends the file's new path
+    # after a rename, so the same button keeps working afterwards.
     rc, out, err = _ssh_run(
-        f"awk -F'\\t' '$1==\"{safe}\"{{print $2; exit}}' {shlex.quote(RENAME_QUEUE)} 2>/dev/null"
+        f"awk -F'\\t' '$1==\"{safe}\"{{p=$2}} END{{if(p!=\"\")print p}}' "
+        f"{shlex.quote(RENAME_QUEUE)} 2>/dev/null"
     )
     p = out.strip()
     # The command silences its own stderr, so any error text here comes from
@@ -228,8 +254,13 @@ def _path_allowed(path):
     norm = posixpath.normpath(path)
     return any(norm.startswith(root.rstrip("/") + "/") for root in RENAME_ROOTS)
 
-def _do_rename(old_path, new_base):
-    """Rename old_path's basename to new_base (extension preserved). Returns (ok, msg)."""
+def _do_rename(old_path, new_base, token=None):
+    """Rename old_path's basename to new_base (extension preserved). Returns (ok, msg).
+
+    When the token the path was looked up with is given, the new path is
+    recorded under it in the queue file, so the file can be renamed again
+    from the same button (to fix a typo, say).
+    """
     old_path = old_path.strip()
     if not old_path or "\n" in old_path or "\x00" in old_path:
         return (False, "bad source path")
@@ -244,8 +275,14 @@ def _do_rename(old_path, new_base):
         return (True, new_base)
     # "--" stops a path that starts with "-" from being read as an option.
     q = shlex.quote
+    # "mv -n" exits 0 without moving anything when the target appeared in the
+    # meantime, so only report success once the old path is really gone.
     cmd = (f"test -e {q(old_path)} && ! test -e {q(new_path)} "
-           f"&& mv -n -- {q(old_path)} {q(new_path)} && echo OK")
+           f"&& mv -n -- {q(old_path)} {q(new_path)} && ! test -e {q(old_path)} && echo OK")
+    safe = _safe_token(token or "")
+    if safe and "\t" not in new_path:
+        # Best effort: the rename itself has already succeeded by this point.
+        cmd += f" && printf '%s\\t%s\\n' {safe} {q(new_path)} >> {q(RENAME_QUEUE)} 2>/dev/null"
     rc, out, err = _ssh_run(cmd)
     if "OK" in out:
         return (True, new_base)
@@ -346,8 +383,44 @@ def _qb_request(method, path, **kwargs):
         print(f"qB request error on {path}: {type(e).__name__}")
         return None
 
+def _num(value):
+    """A number from a qBittorrent JSON field, or 0 when it is missing or odd."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return 0
+    return value
+
+def _format_speed(bytes_per_second):
+    """Human-readable transfer speed, e.g. "1.4 MB/s"."""
+    value = float(bytes_per_second)
+    for unit in ("B/s", "KB/s", "MB/s"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "B/s" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB/s"
+
+# qBittorrent reports 8640000 seconds (100 days) when it cannot estimate.
+QB_ETA_UNKNOWN = 8640000
+
+def _format_eta(seconds):
+    """Human-readable time left ("45s", "12m", "3h 05m", "2d 4h"), or "" when unknown."""
+    seconds = _num(seconds)
+    if seconds <= 0 or seconds >= QB_ETA_UNKNOWN:
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes:02d}m"
+    return f"{hours // 24}d {hours % 24}h"
+
 def _format_status(torrents, limit=20):
     """Render the /status reply: unfinished downloads first, newest first."""
+    # Anything that is not a torrent object is skipped rather than crashing.
+    torrents = [t for t in torrents or [] if isinstance(t, dict)]
     if not torrents:
         return "📭 No torrents in qBittorrent."
     def _progress(t):
@@ -355,12 +428,20 @@ def _format_status(torrents, limit=20):
             return float(t.get("progress") or 0)
         except (TypeError, ValueError):
             return 0.0
-    ordered = sorted(torrents, key=lambda t: (_progress(t) >= 1, -(t.get("added_on") or 0)))
+    ordered = sorted(torrents, key=lambda t: (_progress(t) >= 1, -_num(t.get("added_on"))))
     lines = []
     for t in ordered[:limit]:
         done = _progress(t) >= 1
         name = str(t.get("name") or "?")[:50]
-        lines.append(f"{'✅' if done else '📥'} {name} — {_progress(t) * 100:.1f}% ({t.get('state', 'unknown')})")
+        line = f"{'✅' if done else '📥'} {name} — {_progress(t) * 100:.1f}% ({t.get('state', 'unknown')})"
+        # Speed and time left only mean something while data is arriving.
+        speed = _num(t.get("dlspeed"))
+        if not done and speed > 0:
+            line += f" · {_format_speed(speed)}"
+            eta = _format_eta(t.get("eta"))
+            if eta:
+                line += f" · ETA {eta}"
+        lines.append(line)
     if len(ordered) > limit:
         lines.append(f"…and {len(ordered) - limit} more")
     return "\n".join(lines)
@@ -392,11 +473,40 @@ async def ping(client, message):
     if not user_allowed(message): return
     await message.reply("🏓 Pong!")
 
-async def _queue_magnet(message, magnet):
+def _parse_links(text):
+    """Split what a user sent into links for qBittorrent, one per line.
+
+    Returns (links, None), or (None, bad_line) for the first line that is not
+    a magnet link, an http(s) link to a .torrent file, or a bare info hash.
+    Newer qBittorrent versions answer "Ok." to anything, so without this
+    check a typo would be reported as added.
+    """
+    links = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        is_hash = len(line) == 40 and all(c in "0123456789abcdef" for c in low)
+        if not (low.startswith(("magnet:?", "http://", "https://")) or is_hash):
+            return (None, line)
+        links.append(line)
+    return (links, None)
+
+async def _queue_magnet(message, text):
+    links, bad = _parse_links(text)
+    if bad is not None:
+        shown = bad if len(bad) <= 60 else bad[:60] + "…"
+        await message.reply(f"⚠️ That doesn't look like a magnet link: {shown}\n"
+                            "Links start with magnet:? (one per line for several).")
+        return
+    if not links:
+        await message.reply("Usage: /magnet <magnet_link>")
+        return
     r = await asyncio.to_thread(_qb_request, "POST", "/api/v2/torrents/add",
-                                data={"urls": magnet}, timeout=30)
+                                data={"urls": "\n".join(links)}, timeout=30)
     if _qb_add_ok(r):
-        await message.reply("✅ Magnet added!")
+        await message.reply("✅ Magnet added!" if len(links) == 1 else f"✅ {len(links)} links added!")
     else:
         await message.reply(f"❌ Failed to add magnet: {_qb_failure_text(r)}")
 
@@ -474,21 +584,35 @@ from pyrogram import filters as _filters
 def _user_id_allowed(uid):
     return uid in ALLOWED_USERS
 
+async def _answer(cq, text=None):
+    """Answer a button press without letting a failure stop the handler.
+
+    Telegram only accepts an answer for a short while; when the SSH lookup
+    was slow the answer is rejected, and that must not swallow what follows.
+    """
+    try:
+        if text is None:
+            await cq.answer()
+        else:
+            await cq.answer(text, show_alert=True)
+    except Exception as e:
+        print(f"could not answer callback query: {type(e).__name__}")
+
 @app.on_callback_query(_filters.regex(r"^rn:"))
 async def on_rename_button(client, cq):
     if not _user_id_allowed(cq.from_user.id):
-        await cq.answer("Not allowed", show_alert=True); return
+        await _answer(cq, "Not allowed"); return
     token = cq.data.split(":", 1)[1]
     try:
         path = await asyncio.to_thread(_lookup_path, token)
     except ServerUnavailable as e:
-        await cq.answer(f"Can't reach the media server: {e}", show_alert=True)
+        await _answer(cq, f"Can't reach the media server: {e}")
         return
     if not path:
-        await cq.answer("File not found (already renamed or removed).", show_alert=True)
+        await _answer(cq, "File not found (already renamed or removed).")
         return
     cur = posixpath.basename(path)
-    await cq.answer()
+    await _answer(cq)
     # The button's message can be missing for very old messages; fall back to
     # the user's private chat.
     chat_id = cq.message.chat.id if cq.message else cq.from_user.id
@@ -508,7 +632,9 @@ async def on_rename_reply(client, message):
     replied = message.reply_to_message
     if not replied or not replied.text or "rn-token:" not in replied.text:
         return  # not a reply to our rename prompt; ignore
-    token = replied.text.split("rn-token:", 1)[1].strip()
+    # The token is the last thing in the prompt; the file name shown above it
+    # may itself contain "rn-token:".
+    token = replied.text.rsplit("rn-token:", 1)[1].strip()
     new_name = message.text.strip()
     try:
         path = await asyncio.to_thread(_lookup_path, token)
@@ -518,12 +644,21 @@ async def on_rename_reply(client, message):
     if not path:
         await message.reply("⚠️ File not found (already renamed or removed).")
         return
-    ok, msg = await asyncio.to_thread(_do_rename, path, new_name)
+    ok, msg = await asyncio.to_thread(_do_rename, path, new_name, token)
     if ok:
         await message.reply(f"✅ Renamed to:\n<code>{html.escape(msg)}</code>\n\nJellyfin will rescan shortly.",
                             parse_mode=ParseMode.HTML)
     else:
         await message.reply(f"❌ Rename failed: {msg}")
+
+# Registered last, so it only sees what no handler above wanted: plain text
+# that is neither a known command nor a magnet link. Replies are left alone
+# (they belong to the rename flow).
+@app.on_message(filters.private & filters.text & ~filters.reply)
+async def unrecognised(client, message):
+    if not user_allowed(message): return
+    await message.reply("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
+                        "or use /help to see the commands.")
 
 def start_server():
     server.run(host="0.0.0.0", port=8000)
