@@ -294,7 +294,10 @@ def _do_rename(old_path, new_base, token=None):
 # torrent names, file names and error text ("__", "**", "<...>") and silently
 # drop those characters. Messages that want formatting opt in explicitly.
 app = Client("torrent_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             parse_mode=ParseMode.DISABLED)
+             parse_mode=ParseMode.DISABLED,
+             # Wait out Telegram rate limits of up to a minute and retry,
+             # instead of failing the handler (the default gives up after 10 s).
+             sleep_threshold=60)
 server = Flask(__name__)
 
 # Cached session
@@ -444,6 +447,46 @@ def _format_totals(server_state):
         parts.append(f"💾 {_format_size(free)} free")
     return " · ".join(parts)
 
+# qBittorrent's internal state names, as words. Version 5 renamed "paused" to
+# "stopped"; both are listed. Unknown states are shown as they are.
+STATE_LABELS = {
+    "error": "error",
+    "missingFiles": "files missing",
+    "allocating": "allocating space",
+    "downloading": "downloading",
+    "forcedDL": "downloading",
+    "metaDL": "fetching metadata",
+    "forcedMetaDL": "fetching metadata",
+    "stalledDL": "stalled",
+    "queuedDL": "queued",
+    "pausedDL": "paused",
+    "stoppedDL": "paused",
+    "checkingDL": "checking",
+    "checkingUP": "checking",
+    "checkingResumeData": "checking",
+    "moving": "moving",
+    "uploading": "seeding",
+    "forcedUP": "seeding",
+    "stalledUP": "seeding",
+    "queuedUP": "queued to seed",
+    "pausedUP": "done",
+    "stoppedUP": "done",
+}
+# States that need the owner's attention, or explain why nothing is moving.
+_PROBLEM_STATES = ("error", "missingFiles")
+_PAUSED_STATES = ("pausedDL", "stoppedDL")
+
+def _matching_torrents(torrents, query):
+    """The torrent objects whose name contains every word of query (any case)."""
+    torrents = [t for t in torrents or [] if isinstance(t, dict)]
+    words = query.lower().split()
+    if not words:
+        return torrents
+    return [t for t in torrents if all(w in str(t.get("name") or "").lower() for w in words)]
+
+def _shorten(text, limit=60):
+    return text if len(text) <= limit else text[:limit] + "…"
+
 def _format_status(torrents, limit=20, query=""):
     """Render the /status reply: unfinished downloads first, newest first.
 
@@ -454,13 +497,9 @@ def _format_status(torrents, limit=20, query=""):
     torrents = [t for t in torrents or [] if isinstance(t, dict)]
     if not torrents:
         return "📭 No torrents in qBittorrent."
-    words = query.lower().split()
-    if words:
-        torrents = [t for t in torrents
-                    if all(w in str(t.get("name") or "").lower() for w in words)]
-        if not torrents:
-            shown = query if len(query) <= 60 else query[:60] + "…"
-            return f"🔍 No torrents match: {shown}"
+    torrents = _matching_torrents(torrents, query)
+    if not torrents:
+        return f"🔍 No torrents match: {_shorten(query)}"
     def _progress(t):
         try:
             return float(t.get("progress") or 0)
@@ -471,7 +510,15 @@ def _format_status(torrents, limit=20, query=""):
     for t in ordered[:limit]:
         done = _progress(t) >= 1
         name = str(t.get("name") or "?")[:50]
-        line = f"{'✅' if done else '📥'} {name} — {_progress(t) * 100:.1f}% ({t.get('state', 'unknown')})"
+        state = t.get("state", "unknown")
+        if state in _PROBLEM_STATES:
+            icon = "⚠️"
+        elif state in _PAUSED_STATES:
+            icon = "⏸"
+        else:
+            icon = "✅" if done else "📥"
+        label = STATE_LABELS.get(state, state) if isinstance(state, str) else state
+        line = f"{icon} {name} — {_progress(t) * 100:.1f}% ({label})"
         # Speed and time left only mean something while data is arriving.
         speed = _num(t.get("dlspeed"))
         if not done and speed > 0:
@@ -498,6 +545,7 @@ HELP_TEXT = (
     "Send a .torrent file — add it to qBittorrent\n"
     "/status — list torrents with progress\n"
     "/status <words> — only torrents whose name contains them\n"
+    "/delete <words> — remove the torrent whose name contains them (asks first)\n"
     "/ping — check the bot is alive\n"
     "/help — show this message"
 )
@@ -636,6 +684,73 @@ async def status(client, message):
             totals = _format_totals(data.get("server_state"))
     await message.reply(f"{text}\n\n{totals}" if totals else text)
 
+# --- /delete: remove a torrent, after a confirmation button -------------------
+
+def _is_torrent_hash(value):
+    """True for a qBittorrent torrent id: exactly 40 hexadecimal characters."""
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value.lower())
+
+def _fetch_torrents(**params):
+    """List torrents from qBittorrent. Returns a list, or None when that failed."""
+    r = _qb_request("GET", "/api/v2/torrents/info", params=params or None, timeout=30)
+    if r is None or r.status_code != 200:
+        return None
+    try:
+        torrents = r.json()
+    except ValueError:
+        return None
+    return torrents if isinstance(torrents, list) else None
+
+def _delete_torrent(torrent_hash, delete_files):
+    """Remove one torrent from qBittorrent. Returns (ok, text for the chat)."""
+    found = _fetch_torrents(hashes=torrent_hash)
+    if found is None:
+        return (False, "⚠️ Could not reach qBittorrent; nothing was removed.")
+    # Never trust the server-side filter alone: only act on an exact match.
+    found = [t for t in found if isinstance(t, dict) and str(t.get("hash") or "").lower() == torrent_hash.lower()]
+    if not found:
+        return (False, "⚠️ That torrent is no longer in qBittorrent.")
+    name = str(found[0].get("name") or "?")[:100]
+    r = _qb_request("POST", "/api/v2/torrents/delete", timeout=30,
+                    data={"hashes": torrent_hash, "deleteFiles": "true" if delete_files else "false"})
+    if r is None or r.status_code != 200:
+        return (False, f"❌ Could not remove {name}: {_qb_failure_text(r)}")
+    return (True, f"🗑 Removed: {name}\n" + ("Its files were deleted." if delete_files else "Its files were kept."))
+
+@app.on_message(filters.command("delete") & filters.private)
+async def delete_command(client, message):
+    if not user_allowed(message): return
+    query = " ".join((message.text or "").split()[1:])
+    if not query:
+        await message.reply("Usage: /delete <part of the torrent's name>")
+        return
+    torrents = await asyncio.to_thread(_fetch_torrents)
+    if torrents is None:
+        await message.reply("⚠️ Failed to fetch info.")
+        return
+    matches = [t for t in _matching_torrents(torrents, query) if _is_torrent_hash(t.get("hash"))]
+    if not matches:
+        await message.reply(f"🔍 No torrents match: {_shorten(query)}")
+        return
+    if len(matches) > 1:
+        names = [f"• {str(t.get('name') or '?')[:60]}" for t in matches[:10]]
+        if len(matches) > 10:
+            names.append(f"…and {len(matches) - 10} more")
+        await message.reply(f"{len(matches)} torrents match. Add more words so that only one does:\n"
+                            + "\n".join(names))
+        return
+    t = matches[0]
+    h = t["hash"].lower()
+    # Nothing is removed until one of these buttons is pressed.
+    await message.reply(
+        f"Remove this torrent?\n{str(t.get('name') or '?')[:100]}",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 Remove, keep files", callback_data=f"del:k:{h}")],
+            [InlineKeyboardButton("🔥 Remove and delete files", callback_data=f"del:f:{h}")],
+            [InlineKeyboardButton("Cancel", callback_data=f"del:x:{h}")],
+        ]),
+    )
+
 from pyrogram import filters as _filters
 
 def _user_id_allowed(uid):
@@ -654,6 +769,28 @@ async def _answer(cq, text=None):
             await cq.answer(text, show_alert=True)
     except Exception as e:
         print(f"could not answer callback query: {type(e).__name__}")
+
+@app.on_callback_query(_filters.regex(r"^del:"))
+async def on_delete_button(client, cq):
+    if not cq.from_user or not _user_id_allowed(cq.from_user.id):
+        await _answer(cq, "Not allowed"); return
+    parts = cq.data.split(":") if isinstance(cq.data, str) else []
+    if len(parts) != 3 or parts[1] not in ("k", "f", "x") or not _is_torrent_hash(parts[2]):
+        await _answer(cq, "That button is no longer valid."); return
+    if parts[1] == "x":
+        text = "Cancelled — nothing was removed."
+    else:
+        _ok, text = await asyncio.to_thread(_delete_torrent, parts[2], parts[1] == "f")
+    await _answer(cq)
+    # Replacing the question also removes its buttons, so it cannot be
+    # pressed twice.
+    try:
+        if cq.message:
+            await cq.message.edit_text(text)
+        else:
+            await client.send_message(cq.from_user.id, text)
+    except Exception as e:
+        print(f"could not report the result of a delete button: {type(e).__name__}")
 
 @app.on_callback_query(_filters.regex(r"^rn:"))
 async def on_rename_button(client, cq):
