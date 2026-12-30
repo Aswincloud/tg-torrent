@@ -132,6 +132,7 @@ def test_is_qb_version(response, expected):
     (FakeResponse(200, ""), True),
     (FakeResponse(200, "Fails."), False),
     (FakeResponse(415, ""), False),
+    (FakeResponse(202, '{"failure_count":0,"pending_count":1,"success_count":0}'), True),
     (None, False),
 ])
 def test_qb_add_ok(response, expected):
@@ -192,9 +193,9 @@ def test_format_status_puts_unfinished_first_and_counts_the_rest():
     torrents.append({"name": "old", "progress": 0.5, "state": "downloading", "added_on": 1})
     torrents.append({"name": "new", "progress": 0.25, "state": "stalledDL", "added_on": 2})
     lines = bot._format_status(torrents).split("\n")
-    assert lines[0] == "📥 new — 25.0% (stalledDL)"
+    assert lines[0] == "📥 new — 25.0% (stalled)"
     assert lines[1] == "📥 old — 50.0% (downloading)"
-    assert lines[2] == "✅ done24 — 100.0% (uploading)"
+    assert lines[2] == "✅ done24 — 100.0% (seeding)"
     assert lines[-1] == "…and 7 more"
     assert len(lines) == 21
 
@@ -836,8 +837,8 @@ def test_format_status_shows_speed_and_eta_for_active_downloads():
     assert out == [
         "📥 active — 25.0% (downloading) · 2.0 MB/s · ETA 10m",
         "📥 no eta — 50.0% (downloading) · 100 B/s",
-        "📥 stalled — 50.0% (stalledDL)",
-        "✅ seeding — 100.0% (uploading)",
+        "📥 stalled — 50.0% (stalled)",
+        "✅ seeding — 100.0% (seeding)",
     ]
 
 
@@ -963,3 +964,400 @@ def test_rename_prompt_is_still_sent_when_the_button_answer_expired(monkeypatch,
     asyncio.run(bot.on_rename_button(Client(), Callback()))
     assert len(sent) == 1 and sent[0][0] == 111 and "old.mkv" in sent[0][1]
     assert "could not answer callback query: RuntimeError" in capsys.readouterr().out
+
+
+# --- replies that are not rename answers ----------------------------------------
+
+def test_reply_to_an_ordinary_message_is_not_silently_dropped(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("must not reach SSH"))
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    link = "magnet:?xt=urn:btih:" + "b" * 40
+    # Replying to, say, an earlier "Failed" message with the link again.
+    for earlier in (SimpleNamespace(text="❌ Failed to add magnet: HTTP 502"), SimpleNamespace(text=None)):
+        msg = FakeMessage(link, reply_to=earlier)
+        asyncio.run(bot.on_rename_reply(None, msg))
+        assert msg.shown() == ["✅ Magnet added!"]
+    assert session.posted == [{"urls": link}] * 2
+
+    msg = FakeMessage("thanks", reply_to=SimpleNamespace(text="✅ Magnet added!"))
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.shown() == [bot.UNRECOGNISED_TEXT]
+    assert len(session.posted) == 2
+
+
+def test_rename_reply_without_a_sender_is_ignored(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("must not reach SSH"))
+    msg = FakeMessage("New name", reply_to=SimpleNamespace(text="x\nrn-token:abc"))
+    msg.from_user = None
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.sent == []
+
+
+# --- /status: name filter and totals --------------------------------------------
+
+def test_format_status_filters_by_name():
+    torrents = [{"name": "Ubuntu.24.04.Desktop", "progress": 1, "state": "uploading"},
+                {"name": "debian-13-netinst", "progress": 0.5, "state": "downloading"}]
+    assert bot._format_status(torrents, query="DESKTOP ubuntu").splitlines() == \
+        ["✅ Ubuntu.24.04.Desktop — 100.0% (seeding)"]
+    assert len(bot._format_status(torrents, query="  ").splitlines()) == 2
+    assert bot._format_status(torrents, query="fedora") == "🔍 No torrents match: fedora"
+    assert bot._format_status(torrents, query="x" * 500).endswith("x" * 60 + "…")
+    # An empty client is reported as such, whatever was searched for.
+    assert bot._format_status([], query="fedora") == "📭 No torrents in qBittorrent."
+
+
+@pytest.mark.parametrize("size, expected", [
+    (0, "0 B"), (1023, "1023 B"), (1536, "1.5 KB"), (5 * 1024 ** 3, "5.0 GB"), (3 * 1024 ** 4, "3.0 TB"),
+    (2000 * 1024 ** 4, "2000.0 TB"),
+])
+def test_format_size(size, expected):
+    assert bot._format_size(size) == expected
+
+
+def test_format_totals():
+    state = {"dl_info_speed": 1536, "up_info_speed": 0, "free_space_on_disk": 5 * 1024 ** 3}
+    assert bot._format_totals(state) == "⬇️ 1.5 KB/s · ⬆️ 0 B/s · 💾 5.0 GB free"
+    assert bot._format_totals({"free_space_on_disk": 0}) == "💾 0 B free"
+    assert bot._format_totals({"dl_info_speed": "fast", "free_space_on_disk": None}) == "⬇️ 0 B/s · ⬆️ 0 B/s"
+    for odd in (None, [], "x", {}, {"free_space_on_disk": True}, {"free_space_on_disk": -1},
+                {"free_space_on_disk": float("nan")}):
+        assert bot._format_totals(odd) == ""
+
+
+class _StatusSession:
+    """torrents/info plus a configurable sync/maindata reply."""
+    def __init__(self, maindata):
+        self.maindata, self.calls = maindata, []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url.replace("http://qb.invalid", ""), kwargs.get("params")))
+        r = FakeResponse(200, "")
+        if url.endswith("/torrents/info"):
+            r.json = lambda: [{"name": "Ubuntu", "progress": 1, "state": "uploading"},
+                              {"name": "Debian", "progress": 1, "state": "uploading"}]
+        elif isinstance(self.maindata, Exception):
+            raise self.maindata
+        else:
+            r.json = lambda: self.maindata
+        return r
+
+
+def test_status_filters_by_name_and_appends_totals(monkeypatch):
+    session = _StatusSession({"rid": 1, "server_state": {"dl_info_speed": 0, "up_info_speed": 2048,
+                                                         "free_space_on_disk": 1024 ** 4}})
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage("/status  ubu")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["✅ Ubuntu — 100.0% (seeding)\n\n⬇️ 0 B/s · ⬆️ 2.0 KB/s · 💾 1.0 TB free"]
+    assert session.calls == [("GET", "/api/v2/torrents/info", None),
+                             ("GET", "/api/v2/sync/maindata", {"rid": 0})]
+
+
+@pytest.mark.parametrize("maindata", [OSError("boom"), [], {"server_state": None}, {}, "nope"])
+def test_status_still_answers_when_totals_are_unavailable(monkeypatch, maindata, capsys):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _StatusSession(maindata))
+    msg = FakeMessage("/status")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["✅ Ubuntu — 100.0% (seeding)\n✅ Debian — 100.0% (seeding)"]
+
+
+# --- /status: readable states ---------------------------------------------------
+
+@pytest.mark.parametrize("state, progress, expected", [
+    ("pausedDL", 0.5, "⏸ t — 50.0% (paused)"),
+    ("stoppedDL", 0.5, "⏸ t — 50.0% (paused)"),      # qBittorrent 5 name
+    ("stoppedUP", 1, "✅ t — 100.0% (done)"),
+    ("metaDL", 0, "📥 t — 0.0% (fetching metadata)"),
+    ("error", 0.5, "⚠️ t — 50.0% (error)"),
+    ("missingFiles", 1, "⚠️ t — 100.0% (files missing)"),
+    ("somethingNew", 0.5, "📥 t — 50.0% (somethingNew)"),  # unknown states pass through
+    (None, 0.5, "📥 t — 50.0% (None)"),
+    (["odd"], 0.5, "📥 t — 50.0% (['odd'])"),
+])
+def test_format_status_uses_readable_states(state, progress, expected):
+    assert bot._format_status([{"name": "t", "progress": progress, "state": state}]) == expected
+
+
+# --- /delete --------------------------------------------------------------------
+
+HASH_A, HASH_B = "a" * 40, "B" * 40
+
+
+class _DeleteSession:
+    """A tiny qBittorrent: torrents/info (with the hashes filter) and torrents/delete."""
+    def __init__(self, torrents=None, delete_status=200):
+        self.torrents = torrents if torrents is not None else [
+            {"hash": HASH_A, "name": "Ubuntu __24.04__ <iso>"}, {"hash": HASH_B, "name": "Ubuntu 22.04"},
+            {"hash": "short", "name": "Fedora"}, "junk"]
+        self.delete_status, self.deleted = delete_status, []
+
+    def request(self, method, url, params=None, data=None, **kwargs):
+        path = url.replace("http://qb.invalid", "")
+        if (method, path) == ("GET", "/api/v2/torrents/info"):
+            wanted = (params or {}).get("hashes")
+            r = FakeResponse(200, "")
+            r.json = lambda: [t for t in self.torrents
+                              if wanted is None or (isinstance(t, dict) and t["hash"] == wanted)]
+            return r
+        assert (method, path) == ("POST", "/api/v2/torrents/delete")
+        self.deleted.append(data)
+        return FakeResponse(self.delete_status, "")
+
+
+class FakeKeyboardMessage(FakeMessage):
+    async def reply(self, text, parse_mode=None, reply_markup=None, **kwargs):
+        self.markup = reply_markup
+        return await super().reply(text, parse_mode=parse_mode)
+
+
+class _DeleteCallback:
+    def __init__(self, data, user_id=111, with_message=True):
+        self.data, self.from_user = data, SimpleNamespace(id=user_id)
+        self.alerts, self.edits = [], []
+        self.message = SimpleNamespace(edit_text=self._edit) if with_message else None
+
+    async def _edit(self, text, **kwargs):
+        assert "reply_markup" not in kwargs  # the buttons must go away
+        self.edits.append(text)
+
+    async def answer(self, text=None, **k):
+        self.alerts.append(text)
+
+
+def test_delete_asks_before_removing_anything(monkeypatch):
+    session = _DeleteSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeKeyboardMessage("/delete ubuntu 24.04")
+    asyncio.run(bot.delete_command(None, msg))
+    assert msg.shown() == ["Remove this torrent?\nUbuntu __24.04__ <iso>"]
+    buttons = [row[0].callback_data for row in msg.markup.inline_keyboard]
+    assert buttons == [f"del:k:{HASH_A}", f"del:f:{HASH_A}", f"del:x:{HASH_A}"]
+    assert all(len(b.encode()) <= 64 for b in buttons)  # Telegram's limit
+    assert session.deleted == []
+
+
+def test_delete_needs_exactly_one_match(monkeypatch):
+    session = _DeleteSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    for text, expected in (
+        ("/delete", "Usage: /delete <part of the torrent's name>"),
+        ("/delete debian", "🔍 No torrents match: debian"),
+        # A torrent without a usable id cannot be removed by a button.
+        ("/delete fedora", "🔍 No torrents match: fedora"),
+        ("/delete ubuntu", "2 torrents match. Add more words so that only one does:\n"
+                           "• Ubuntu __24.04__ <iso>\n• Ubuntu 22.04"),
+    ):
+        msg = FakeKeyboardMessage(text)
+        asyncio.run(bot.delete_command(None, msg))
+        assert msg.shown() == [expected]
+        assert not hasattr(msg, "markup") or msg.markup is None
+    assert session.deleted == []
+
+
+def test_delete_lists_at_most_ten_matches(monkeypatch):
+    session = _DeleteSession([{"hash": f"{i:040x}", "name": f"show e{i}"} for i in range(13)])
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeKeyboardMessage("/delete show")
+    asyncio.run(bot.delete_command(None, msg))
+    lines = msg.shown()[0].splitlines()
+    assert len(lines) == 12 and lines[-1] == "…and 3 more"
+
+
+@pytest.mark.parametrize("action, flag, outcome", [
+    ("k", "false", "Its files were kept."), ("f", "true", "Its files were deleted.")])
+def test_delete_buttons_remove_the_torrent(monkeypatch, action, flag, outcome):
+    session = _DeleteSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    cq = _DeleteCallback(f"del:{action}:{HASH_A}")
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert session.deleted == [{"hashes": HASH_A, "deleteFiles": flag}]
+    assert cq.edits == [f"🗑 Removed: Ubuntu __24.04__ <iso>\n{outcome}"]
+    assert cq.alerts == [None]
+
+
+def test_delete_cancel_and_stale_buttons_remove_nothing(monkeypatch):
+    session = _DeleteSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    cq = _DeleteCallback(f"del:x:{HASH_A}")
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.edits == ["Cancelled — nothing was removed."]
+
+    # The torrent has gone in the meantime (or was removed by the first press).
+    cq = _DeleteCallback("del:f:" + "c" * 40)
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.edits == ["⚠️ That torrent is no longer in qBittorrent."]
+    assert session.deleted == []
+
+
+@pytest.mark.parametrize("data", ["del:", "del:f:", "del:f:all", "del:z:" + "a" * 40, "del:f:" + "a" * 39,
+                                  "del:f:" + "a" * 40 + "|" + "b" * 40, "del:f:" + "a" * 40 + ":x",
+                                  "del:f:" + "g" * 40, b"del:f:" + b"a" * 40])
+def test_delete_button_rejects_malformed_data(monkeypatch, data):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    cq = _DeleteCallback(data)
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.alerts == ["That button is no longer valid."] and cq.edits == []
+
+
+def test_delete_is_only_for_the_allowlist(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    msg = FakeKeyboardMessage("/delete ubuntu", user_id=999)
+    asyncio.run(bot.delete_command(None, msg))
+    assert msg.sent == []
+    cq = _DeleteCallback(f"del:f:{HASH_A}", user_id=999)
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.alerts == ["Not allowed"] and cq.edits == []
+
+
+def test_delete_reports_failures(monkeypatch, capsys):
+    session = _DeleteSession(delete_status=500)
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    cq = _DeleteCallback(f"del:k:{HASH_A}")
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.edits == ["❌ Could not remove Ubuntu __24.04__ <iso>: HTTP 500"]
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: None)
+    cq = _DeleteCallback(f"del:k:{HASH_A}")
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.edits == ["⚠️ Could not reach qBittorrent; nothing was removed."]
+    msg = FakeKeyboardMessage("/delete ubuntu")
+    asyncio.run(bot.delete_command(None, msg))
+    assert msg.shown() == ["⚠️ Failed to fetch info."]
+
+
+def test_delete_ignores_a_server_that_returns_the_wrong_torrent(monkeypatch):
+    # A WebUI that ignored the hashes filter must not get a different torrent removed.
+    class Session(_DeleteSession):
+        def request(self, method, url, params=None, **kwargs):
+            return super().request(method, url, params=None, **kwargs)
+
+    session = Session([{"hash": HASH_B, "name": "other"}])
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    cq = _DeleteCallback(f"del:f:{HASH_A}")
+    asyncio.run(bot.on_delete_button(None, cq))
+    assert cq.edits == ["⚠️ That torrent is no longer in qBittorrent."] and session.deleted == []
+
+
+def test_delete_result_is_sent_when_the_button_message_is_gone(monkeypatch):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _DeleteSession())
+    sent = []
+
+    class Client:
+        async def send_message(self, chat_id, text, **kwargs):
+            sent.append((chat_id, text))
+
+    asyncio.run(bot.on_delete_button(Client(), _DeleteCallback(f"del:x:{HASH_A}", with_message=False)))
+    assert sent == [(111, "Cancelled — nothing was removed.")]
+
+
+def test_delete_command_is_registered_before_the_catch_alls():
+    bot.app.dispatcher.loop.run_until_complete(asyncio.sleep(0))
+    handlers = [h.callback for group in bot.app.dispatcher.groups.values() for h in group
+                if type(h).__name__ == "MessageHandler"]
+    assert handlers.index(bot.delete_command) < handlers.index(bot.on_rename_reply) < handlers.index(bot.unrecognised)
+
+
+def test_client_waits_out_short_rate_limits():
+    assert bot.app.sleep_threshold == 60
+
+
+# --- links pasted without /magnet ------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("magnet:?xt=urn:btih:abc", True),
+    ("A" * 40, True),
+    ("https://example.org/files/ubuntu.torrent", True),
+    ("HTTP://example.org/a.TORRENT?key=1#frag", True),
+    ("https://example.org/a.torrent\n\n" + "b" * 40 + "\nmagnet:?xt=1", True),
+    # A magnet link first keeps its precise error message for the bad line.
+    ("magnet:?xt=1\nnot a link", True),
+    ("https://example.org/page.html", False),
+    ("https://example.org/?file=a.torrent", False),
+    ("https://example.org/a.torrent and more", False),
+    ("https://example.org/a.torrent\nhello", False),
+    ("a" * 39, False), ("g" * 40, False), ("ftp://example.org/a.torrent", False),
+    ("", False), ("  \n ", False), (None, False),
+])
+def test_bare_links_are_recognised(text, expected):
+    assert bot._is_bare_magnet(None, None, SimpleNamespace(text=text)) is expected
+
+
+def test_bare_torrent_address_is_queued(monkeypatch):
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage(" https://example.org/a.torrent\n")
+    asyncio.run(bot.add_bare_magnet(None, msg))
+    assert msg.shown() == ["✅ Magnet added!"]
+    assert session.posted == [{"urls": "https://example.org/a.torrent"}]
+
+
+# --- /pause and /resume -----------------------------------------------------------
+
+class _PauseSession(_DeleteSession):
+    """qBittorrent that only knows one generation of the pause/resume endpoints."""
+    def __init__(self, known, status=200):
+        super().__init__()
+        self.known, self.status, self.posts = known, status, []
+
+    def request(self, method, url, params=None, data=None, **kwargs):
+        path = url.replace("http://qb.invalid/api/v2/torrents/", "")
+        if method == "GET":
+            return super().request(method, url, params=params, data=data, **kwargs)
+        self.posts.append((path, data))
+        return FakeResponse(self.status if path in self.known else 404, "")
+
+
+@pytest.mark.parametrize("known, handler, text, posts, reply", [
+    (("stop", "start"), "pause_command", "/pause", [("stop", {"hashes": "all"})], "⏸ Paused all torrents."),
+    (("pause", "resume"), "pause_command", "/pause",
+     [("stop", {"hashes": "all"}), ("pause", {"hashes": "all"})], "⏸ Paused all torrents."),
+    (("stop", "start"), "resume_command", "/resume", [("start", {"hashes": "all"})], "▶️ Resumed all torrents."),
+    (("pause", "resume"), "resume_command", "/resume  ubuntu",
+     [("start", {"hashes": HASH_A + "|" + HASH_B}), ("resume", {"hashes": HASH_A + "|" + HASH_B})],
+     "▶️ Resumed:\n• Ubuntu __24.04__ <iso>\n• Ubuntu 22.04"),
+    (("stop", "start"), "pause_command", "/pause 24.04", [("stop", {"hashes": HASH_A})],
+     "⏸ Paused:\n• Ubuntu __24.04__ <iso>"),
+    # Nothing matches, or only a torrent without a usable id: no request at all.
+    (("stop", "start"), "pause_command", "/pause debian", [], "🔍 No torrents match: debian"),
+    (("stop", "start"), "pause_command", "/pause fedora", [], "🔍 No torrents match: fedora"),
+    ((), "pause_command", "/pause", [("stop", {"hashes": "all"}), ("pause", {"hashes": "all"})],
+     "❌ Failed: HTTP 404"),
+])
+def test_pause_and_resume(monkeypatch, known, handler, text, posts, reply):
+    session = _PauseSession(known)
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage(text)
+    asyncio.run(getattr(bot, handler)(None, msg))
+    assert session.posts == posts
+    assert msg.shown() == [reply]
+
+
+def test_pause_does_not_retry_real_failures_and_respects_the_allowlist(monkeypatch, capsys):
+    session = _PauseSession(("stop", "start"), status=500)
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage("/pause")
+    asyncio.run(bot.pause_command(None, msg))
+    assert session.posts == [("stop", {"hashes": "all"})] and msg.shown() == ["❌ Failed: HTTP 500"]
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: None)
+    for text, reply in (("/resume", "❌ Failed: could not reach or log in to qBittorrent"),
+                        ("/resume x", "⚠️ Failed to fetch info.")):
+        msg = FakeMessage(text)
+        asyncio.run(bot.resume_command(None, msg))
+        assert msg.shown() == [reply]
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    for handler in (bot.pause_command, bot.resume_command):
+        msg = FakeMessage("/pause", user_id=999)
+        asyncio.run(handler(None, msg))
+        assert msg.sent == []
+
+
+def test_pause_and_resume_are_registered_before_the_catch_alls():
+    bot.app.dispatcher.loop.run_until_complete(asyncio.sleep(0))
+    handlers = [h.callback for group in bot.app.dispatcher.groups.values() for h in group
+                if type(h).__name__ == "MessageHandler"]
+    for h in (bot.pause_command, bot.resume_command):
+        assert handlers.index(h) < handlers.index(bot.on_rename_reply)

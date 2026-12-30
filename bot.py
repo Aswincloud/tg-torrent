@@ -294,7 +294,10 @@ def _do_rename(old_path, new_base, token=None):
 # torrent names, file names and error text ("__", "**", "<...>") and silently
 # drop those characters. Messages that want formatting opt in explicitly.
 app = Client("torrent_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             parse_mode=ParseMode.DISABLED)
+             parse_mode=ParseMode.DISABLED,
+             # Wait out Telegram rate limits of up to a minute and retry,
+             # instead of failing the handler (the default gives up after 10 s).
+             sleep_threshold=60)
 server = Flask(__name__)
 
 # Cached session
@@ -317,8 +320,10 @@ def _qb_add_ok(r):
 
     Older WebUI versions answer 200 with the body "Fails." when nothing was
     added (invalid link, duplicate torrent), so the status code is not enough.
+    Version 5.2 and later answer 202 for a web address, which they download in
+    the background.
     """
-    if r is None or r.status_code != 200:
+    if r is None or r.status_code not in (200, 202):
         return False
     return (r.text or "").strip().lower() != "fails."
 
@@ -398,6 +403,15 @@ def _format_speed(bytes_per_second):
         value /= 1024
     return f"{value:.1f} GB/s"
 
+def _format_size(num_bytes):
+    """Human-readable size, e.g. "120.5 GB"."""
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
 # qBittorrent reports 8640000 seconds (100 days) when it cannot estimate.
 QB_ETA_UNKNOWN = 8640000
 
@@ -417,12 +431,77 @@ def _format_eta(seconds):
         return f"{hours}h {minutes:02d}m"
     return f"{hours // 24}d {hours % 24}h"
 
-def _format_status(torrents, limit=20):
-    """Render the /status reply: unfinished downloads first, newest first."""
+def _format_totals(server_state):
+    """One-line /status footer: overall speeds and free disk space.
+
+    Takes the "server_state" object of qBittorrent's sync/maindata reply and
+    returns "" when it holds nothing usable, so the footer is simply left out.
+    """
+    if not isinstance(server_state, dict):
+        return ""
+    parts = []
+    if "dl_info_speed" in server_state or "up_info_speed" in server_state:
+        parts.append(f"⬇️ {_format_speed(_num(server_state.get('dl_info_speed')))}")
+        parts.append(f"⬆️ {_format_speed(_num(server_state.get('up_info_speed')))}")
+    free = server_state.get("free_space_on_disk")
+    # Zero is shown too: a full disk is exactly when this line matters.
+    if type(free) in (int, float) and free >= 0:
+        parts.append(f"💾 {_format_size(free)} free")
+    return " · ".join(parts)
+
+# qBittorrent's internal state names, as words. Version 5 renamed "paused" to
+# "stopped"; both are listed. Unknown states are shown as they are.
+STATE_LABELS = {
+    "error": "error",
+    "missingFiles": "files missing",
+    "allocating": "allocating space",
+    "downloading": "downloading",
+    "forcedDL": "downloading",
+    "metaDL": "fetching metadata",
+    "forcedMetaDL": "fetching metadata",
+    "stalledDL": "stalled",
+    "queuedDL": "queued",
+    "pausedDL": "paused",
+    "stoppedDL": "paused",
+    "checkingDL": "checking",
+    "checkingUP": "checking",
+    "checkingResumeData": "checking",
+    "moving": "moving",
+    "uploading": "seeding",
+    "forcedUP": "seeding",
+    "stalledUP": "seeding",
+    "queuedUP": "queued to seed",
+    "pausedUP": "done",
+    "stoppedUP": "done",
+}
+# States that need the owner's attention, or explain why nothing is moving.
+_PROBLEM_STATES = ("error", "missingFiles")
+_PAUSED_STATES = ("pausedDL", "stoppedDL")
+
+def _matching_torrents(torrents, query):
+    """The torrent objects whose name contains every word of query (any case)."""
+    torrents = [t for t in torrents or [] if isinstance(t, dict)]
+    words = query.lower().split()
+    if not words:
+        return torrents
+    return [t for t in torrents if all(w in str(t.get("name") or "").lower() for w in words)]
+
+def _shorten(text, limit=60):
+    return text if len(text) <= limit else text[:limit] + "…"
+
+def _format_status(torrents, limit=20, query=""):
+    """Render the /status reply: unfinished downloads first, newest first.
+
+    With a query, only torrents whose name contains every word of it (in any
+    letter case) are listed.
+    """
     # Anything that is not a torrent object is skipped rather than crashing.
     torrents = [t for t in torrents or [] if isinstance(t, dict)]
     if not torrents:
         return "📭 No torrents in qBittorrent."
+    torrents = _matching_torrents(torrents, query)
+    if not torrents:
+        return f"🔍 No torrents match: {_shorten(query)}"
     def _progress(t):
         try:
             return float(t.get("progress") or 0)
@@ -433,7 +512,15 @@ def _format_status(torrents, limit=20):
     for t in ordered[:limit]:
         done = _progress(t) >= 1
         name = str(t.get("name") or "?")[:50]
-        line = f"{'✅' if done else '📥'} {name} — {_progress(t) * 100:.1f}% ({t.get('state', 'unknown')})"
+        state = t.get("state", "unknown")
+        if state in _PROBLEM_STATES:
+            icon = "⚠️"
+        elif state in _PAUSED_STATES:
+            icon = "⏸"
+        else:
+            icon = "✅" if done else "📥"
+        label = STATE_LABELS.get(state, state) if isinstance(state, str) else state
+        line = f"{icon} {name} — {_progress(t) * 100:.1f}% ({label})"
         # Speed and time left only mean something while data is arriving.
         speed = _num(t.get("dlspeed"))
         if not done and speed > 0:
@@ -456,9 +543,14 @@ def user_allowed(message):
 
 HELP_TEXT = (
     "🤖 tg-torrent\n\n"
-    "/magnet <link> — add a magnet link (or just send the link)\n"
+    "/magnet <link> — add a magnet link (or just send the link, a .torrent "
+    "web address or an info hash)\n"
     "Send a .torrent file — add it to qBittorrent\n"
     "/status — list torrents with progress\n"
+    "/status <words> — only torrents whose name contains them\n"
+    "/pause, /resume — pause or resume all torrents, or only those whose name "
+    "contains the words that follow\n"
+    "/delete <words> — remove the torrent whose name contains them (asks first)\n"
     "/ping — check the bot is alive\n"
     "/help — show this message"
 )
@@ -518,10 +610,33 @@ async def add_magnet(client, message):
         return
     await _queue_magnet(message, message.text.split(None, 1)[1])
 
-def _is_bare_magnet(_, __, message):
-    return (message.text or "").lstrip().lower().startswith("magnet:?")
+UNRECOGNISED_TEXT = ("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
+                     "or use /help to see the commands.")
 
-# A magnet link pasted on its own, without the /magnet command. Replies are
+def _is_bare_link(line):
+    """True when a line is unmistakably something to download.
+
+    A magnet link, a bare 40-character info hash, or an http(s) address whose
+    path ends in ".torrent". Other web addresses are not guessed at: they
+    still need the /magnet command.
+    """
+    low = line.strip().lower()
+    if low.startswith("magnet:?"):
+        return True
+    if len(low) == 40 and all(c in "0123456789abcdef" for c in low):
+        return True
+    if low.startswith(("http://", "https://")) and not any(c.isspace() for c in low):
+        return low.split("#", 1)[0].split("?", 1)[0].endswith(".torrent")
+    return False
+
+def _is_bare_magnet(_, __, message):
+    text = (message.text or "").strip()
+    if text.lower().startswith("magnet:?"):
+        return True
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(_is_bare_link(line) for line in lines)
+
+# A link pasted on its own, without the /magnet command. Replies are
 # left alone so a rename answer is never mistaken for a link.
 @app.on_message(filters.private & filters.text & ~filters.reply & filters.create(_is_bare_magnet))
 async def add_bare_magnet(client, message):
@@ -577,7 +692,142 @@ async def status(client, message):
     if not isinstance(torrents, list):
         await message.reply("⚠️ qBittorrent sent an unexpected reply.")
         return
-    await message.reply(_format_status(torrents))
+    # "/status some words" narrows the list down by name.
+    query = " ".join((message.text or "").split()[1:])
+    text = _format_status(torrents, query=query)
+    # Overall speeds and free disk space: a nicety, so any failure just
+    # leaves the footer out.
+    totals = ""
+    r = await asyncio.to_thread(_qb_request, "GET", "/api/v2/sync/maindata",
+                                params={"rid": 0}, timeout=30)
+    if r is not None and r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            totals = _format_totals(data.get("server_state"))
+    await message.reply(f"{text}\n\n{totals}" if totals else text)
+
+# --- /delete: remove a torrent, after a confirmation button -------------------
+
+def _is_torrent_hash(value):
+    """True for a qBittorrent torrent id: exactly 40 hexadecimal characters."""
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value.lower())
+
+def _fetch_torrents(**params):
+    """List torrents from qBittorrent. Returns a list, or None when that failed."""
+    r = _qb_request("GET", "/api/v2/torrents/info", params=params or None, timeout=30)
+    if r is None or r.status_code != 200:
+        return None
+    try:
+        torrents = r.json()
+    except ValueError:
+        return None
+    return torrents if isinstance(torrents, list) else None
+
+def _delete_torrent(torrent_hash, delete_files):
+    """Remove one torrent from qBittorrent. Returns (ok, text for the chat)."""
+    found = _fetch_torrents(hashes=torrent_hash)
+    if found is None:
+        return (False, "⚠️ Could not reach qBittorrent; nothing was removed.")
+    # Never trust the server-side filter alone: only act on an exact match.
+    found = [t for t in found if isinstance(t, dict) and str(t.get("hash") or "").lower() == torrent_hash.lower()]
+    if not found:
+        return (False, "⚠️ That torrent is no longer in qBittorrent.")
+    name = str(found[0].get("name") or "?")[:100]
+    r = _qb_request("POST", "/api/v2/torrents/delete", timeout=30,
+                    data={"hashes": torrent_hash, "deleteFiles": "true" if delete_files else "false"})
+    if r is None or r.status_code != 200:
+        return (False, f"❌ Could not remove {name}: {_qb_failure_text(r)}")
+    return (True, f"🗑 Removed: {name}\n" + ("Its files were deleted." if delete_files else "Its files were kept."))
+
+@app.on_message(filters.command("delete") & filters.private)
+async def delete_command(client, message):
+    if not user_allowed(message): return
+    query = " ".join((message.text or "").split()[1:])
+    if not query:
+        await message.reply("Usage: /delete <part of the torrent's name>")
+        return
+    torrents = await asyncio.to_thread(_fetch_torrents)
+    if torrents is None:
+        await message.reply("⚠️ Failed to fetch info.")
+        return
+    matches = [t for t in _matching_torrents(torrents, query) if _is_torrent_hash(t.get("hash"))]
+    if not matches:
+        await message.reply(f"🔍 No torrents match: {_shorten(query)}")
+        return
+    if len(matches) > 1:
+        names = [f"• {str(t.get('name') or '?')[:60]}" for t in matches[:10]]
+        if len(matches) > 10:
+            names.append(f"…and {len(matches) - 10} more")
+        await message.reply(f"{len(matches)} torrents match. Add more words so that only one does:\n"
+                            + "\n".join(names))
+        return
+    t = matches[0]
+    h = t["hash"].lower()
+    # Nothing is removed until one of these buttons is pressed.
+    await message.reply(
+        f"Remove this torrent?\n{str(t.get('name') or '?')[:100]}",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🗑 Remove, keep files", callback_data=f"del:k:{h}")],
+            [InlineKeyboardButton("🔥 Remove and delete files", callback_data=f"del:f:{h}")],
+            [InlineKeyboardButton("Cancel", callback_data=f"del:x:{h}")],
+        ]),
+    )
+
+# --- /pause and /resume --------------------------------------------------------
+
+def _set_paused(hashes, pause):
+    """Pause or resume torrents ("all", or ids joined with "|"). Returns the response.
+
+    qBittorrent 5 renamed the endpoints (pause/resume became stop/start) and
+    answers 404 for the old names, as version 4 does for the new ones, so the
+    other name is tried when the first is not found.
+    """
+    r = None
+    for name in (("stop", "pause") if pause else ("start", "resume")):
+        r = _qb_request("POST", f"/api/v2/torrents/{name}", data={"hashes": hashes}, timeout=30)
+        if r is None or r.status_code != 404:
+            break
+    return r
+
+async def _pause_or_resume(message, pause):
+    done, icon = ("Paused", "⏸") if pause else ("Resumed", "▶️")
+    query = " ".join((message.text or "").split()[1:])
+    names = []
+    if query:
+        torrents = await asyncio.to_thread(_fetch_torrents)
+        if torrents is None:
+            await message.reply("⚠️ Failed to fetch info.")
+            return
+        matches = [t for t in _matching_torrents(torrents, query) if _is_torrent_hash(t.get("hash"))]
+        if not matches:
+            await message.reply(f"🔍 No torrents match: {_shorten(query)}")
+            return
+        hashes = "|".join(t["hash"] for t in matches)
+        names = [f"• {str(t.get('name') or '?')[:60]}" for t in matches[:10]]
+        if len(matches) > 10:
+            names.append(f"…and {len(matches) - 10} more")
+    else:
+        hashes = "all"
+    r = await asyncio.to_thread(_set_paused, hashes, pause)
+    if r is None or r.status_code != 200:
+        await message.reply(f"❌ Failed: {_qb_failure_text(r)}")
+    elif names:
+        await message.reply(f"{icon} {done}:\n" + "\n".join(names))
+    else:
+        await message.reply(f"{icon} {done} all torrents.")
+
+@app.on_message(filters.command("pause") & filters.private)
+async def pause_command(client, message):
+    if not user_allowed(message): return
+    await _pause_or_resume(message, True)
+
+@app.on_message(filters.command("resume") & filters.private)
+async def resume_command(client, message):
+    if not user_allowed(message): return
+    await _pause_or_resume(message, False)
 
 from pyrogram import filters as _filters
 
@@ -597,6 +847,28 @@ async def _answer(cq, text=None):
             await cq.answer(text, show_alert=True)
     except Exception as e:
         print(f"could not answer callback query: {type(e).__name__}")
+
+@app.on_callback_query(_filters.regex(r"^del:"))
+async def on_delete_button(client, cq):
+    if not cq.from_user or not _user_id_allowed(cq.from_user.id):
+        await _answer(cq, "Not allowed"); return
+    parts = cq.data.split(":") if isinstance(cq.data, str) else []
+    if len(parts) != 3 or parts[1] not in ("k", "f", "x") or not _is_torrent_hash(parts[2]):
+        await _answer(cq, "That button is no longer valid."); return
+    if parts[1] == "x":
+        text = "Cancelled — nothing was removed."
+    else:
+        _ok, text = await asyncio.to_thread(_delete_torrent, parts[2], parts[1] == "f")
+    await _answer(cq)
+    # Replacing the question also removes its buttons, so it cannot be
+    # pressed twice.
+    try:
+        if cq.message:
+            await cq.message.edit_text(text)
+        else:
+            await client.send_message(cq.from_user.id, text)
+    except Exception as e:
+        print(f"could not report the result of a delete button: {type(e).__name__}")
 
 @app.on_callback_query(_filters.regex(r"^rn:"))
 async def on_rename_button(client, cq):
@@ -627,11 +899,18 @@ async def on_rename_button(client, cq):
 
 @app.on_message(_filters.private & _filters.reply & _filters.text)
 async def on_rename_reply(client, message):
-    if not _user_id_allowed(message.from_user.id):
+    if not user_allowed(message):
         return
     replied = message.reply_to_message
     if not replied or not replied.text or "rn-token:" not in replied.text:
-        return  # not a reply to our rename prompt; ignore
+        # Not an answer to a rename prompt: the user replied to some other
+        # message (Telegram also does this on a swipe). Treat the text as if
+        # it had been sent on its own instead of ignoring it.
+        if _is_bare_magnet(None, None, message):
+            await _queue_magnet(message, message.text.strip())
+        else:
+            await message.reply(UNRECOGNISED_TEXT)
+        return
     # The token is the last thing in the prompt; the file name shown above it
     # may itself contain "rn-token:".
     token = replied.text.rsplit("rn-token:", 1)[1].strip()
@@ -657,8 +936,7 @@ async def on_rename_reply(client, message):
 @app.on_message(filters.private & filters.text & ~filters.reply)
 async def unrecognised(client, message):
     if not user_allowed(message): return
-    await message.reply("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
-                        "or use /help to see the commands.")
+    await message.reply(UNRECOGNISED_TEXT)
 
 def start_server():
     server.run(host="0.0.0.0", port=8000)

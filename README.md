@@ -4,9 +4,12 @@ A Telegram bot that lets you add torrents to your qBittorrent instance remotely 
 
 ## Features
 
-- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own; several links, one per line, are added together)
+- `/magnet <link>` — add a magnet link to qBittorrent (or just paste the link on its own; several links, one per line, are added together). A web address ending in `.torrent` or a bare 40-character info hash can be pasted the same way
 - Send a `.torrent` file directly — auto-uploaded
-- `/status` — list torrents with progress (unfinished downloads first), plus speed and time left for active downloads
+- `/status` — list torrents with progress (unfinished downloads first) and a readable state (paused, stalled, seeding, error…), plus speed and time left for active downloads
+- `/status <words>` — only torrents whose name contains those words; every `/status` reply ends with the overall download/upload speed and the free disk space qBittorrent reports
+- `/pause` and `/resume` — pause or resume every torrent, or only those whose name contains the words that follow (works with qBittorrent 4 and 5)
+- `/delete <words>` — remove the one torrent whose name contains those words. The bot shows the torrent and asks first, with buttons to keep or delete its files, or cancel
 - `/ping` — health check
 - `/help` — list the commands
 - Rename button — rename a finished, sorted media file on the server over SSH (optional, see below); the same button keeps working after a rename, so a typo can be fixed
