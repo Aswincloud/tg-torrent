@@ -320,8 +320,10 @@ def _qb_add_ok(r):
 
     Older WebUI versions answer 200 with the body "Fails." when nothing was
     added (invalid link, duplicate torrent), so the status code is not enough.
+    Version 5.2 and later answer 202 for a web address, which they download in
+    the background.
     """
-    if r is None or r.status_code != 200:
+    if r is None or r.status_code not in (200, 202):
         return False
     return (r.text or "").strip().lower() != "fails."
 

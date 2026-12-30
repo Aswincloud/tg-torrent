@@ -132,6 +132,7 @@ def test_is_qb_version(response, expected):
     (FakeResponse(200, ""), True),
     (FakeResponse(200, "Fails."), False),
     (FakeResponse(415, ""), False),
+    (FakeResponse(202, '{"failure_count":0,"pending_count":1,"success_count":0}'), True),
     (None, False),
 ])
 def test_qb_add_ok(response, expected):
