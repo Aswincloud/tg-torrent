@@ -541,10 +541,13 @@ def user_allowed(message):
 
 HELP_TEXT = (
     "🤖 tg-torrent\n\n"
-    "/magnet <link> — add a magnet link (or just send the link)\n"
+    "/magnet <link> — add a magnet link (or just send the link, a .torrent "
+    "web address or an info hash)\n"
     "Send a .torrent file — add it to qBittorrent\n"
     "/status — list torrents with progress\n"
     "/status <words> — only torrents whose name contains them\n"
+    "/pause, /resume — pause or resume all torrents, or only those whose name "
+    "contains the words that follow\n"
     "/delete <words> — remove the torrent whose name contains them (asks first)\n"
     "/ping — check the bot is alive\n"
     "/help — show this message"
@@ -608,10 +611,30 @@ async def add_magnet(client, message):
 UNRECOGNISED_TEXT = ("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
                      "or use /help to see the commands.")
 
-def _is_bare_magnet(_, __, message):
-    return (message.text or "").lstrip().lower().startswith("magnet:?")
+def _is_bare_link(line):
+    """True when a line is unmistakably something to download.
 
-# A magnet link pasted on its own, without the /magnet command. Replies are
+    A magnet link, a bare 40-character info hash, or an http(s) address whose
+    path ends in ".torrent". Other web addresses are not guessed at: they
+    still need the /magnet command.
+    """
+    low = line.strip().lower()
+    if low.startswith("magnet:?"):
+        return True
+    if len(low) == 40 and all(c in "0123456789abcdef" for c in low):
+        return True
+    if low.startswith(("http://", "https://")) and not any(c.isspace() for c in low):
+        return low.split("#", 1)[0].split("?", 1)[0].endswith(".torrent")
+    return False
+
+def _is_bare_magnet(_, __, message):
+    text = (message.text or "").strip()
+    if text.lower().startswith("magnet:?"):
+        return True
+    lines = [line for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(_is_bare_link(line) for line in lines)
+
+# A link pasted on its own, without the /magnet command. Replies are
 # left alone so a rename answer is never mistaken for a link.
 @app.on_message(filters.private & filters.text & ~filters.reply & filters.create(_is_bare_magnet))
 async def add_bare_magnet(client, message):
@@ -750,6 +773,59 @@ async def delete_command(client, message):
             [InlineKeyboardButton("Cancel", callback_data=f"del:x:{h}")],
         ]),
     )
+
+# --- /pause and /resume --------------------------------------------------------
+
+def _set_paused(hashes, pause):
+    """Pause or resume torrents ("all", or ids joined with "|"). Returns the response.
+
+    qBittorrent 5 renamed the endpoints (pause/resume became stop/start) and
+    answers 404 for the old names, as version 4 does for the new ones, so the
+    other name is tried when the first is not found.
+    """
+    r = None
+    for name in (("stop", "pause") if pause else ("start", "resume")):
+        r = _qb_request("POST", f"/api/v2/torrents/{name}", data={"hashes": hashes}, timeout=30)
+        if r is None or r.status_code != 404:
+            break
+    return r
+
+async def _pause_or_resume(message, pause):
+    done, icon = ("Paused", "⏸") if pause else ("Resumed", "▶️")
+    query = " ".join((message.text or "").split()[1:])
+    names = []
+    if query:
+        torrents = await asyncio.to_thread(_fetch_torrents)
+        if torrents is None:
+            await message.reply("⚠️ Failed to fetch info.")
+            return
+        matches = [t for t in _matching_torrents(torrents, query) if _is_torrent_hash(t.get("hash"))]
+        if not matches:
+            await message.reply(f"🔍 No torrents match: {_shorten(query)}")
+            return
+        hashes = "|".join(t["hash"] for t in matches)
+        names = [f"• {str(t.get('name') or '?')[:60]}" for t in matches[:10]]
+        if len(matches) > 10:
+            names.append(f"…and {len(matches) - 10} more")
+    else:
+        hashes = "all"
+    r = await asyncio.to_thread(_set_paused, hashes, pause)
+    if r is None or r.status_code != 200:
+        await message.reply(f"❌ Failed: {_qb_failure_text(r)}")
+    elif names:
+        await message.reply(f"{icon} {done}:\n" + "\n".join(names))
+    else:
+        await message.reply(f"{icon} {done} all torrents.")
+
+@app.on_message(filters.command("pause") & filters.private)
+async def pause_command(client, message):
+    if not user_allowed(message): return
+    await _pause_or_resume(message, True)
+
+@app.on_message(filters.command("resume") & filters.private)
+async def resume_command(client, message):
+    if not user_allowed(message): return
+    await _pause_or_resume(message, False)
 
 from pyrogram import filters as _filters
 

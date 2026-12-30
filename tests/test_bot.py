@@ -1260,3 +1260,103 @@ def test_delete_command_is_registered_before_the_catch_alls():
 
 def test_client_waits_out_short_rate_limits():
     assert bot.app.sleep_threshold == 60
+
+
+# --- links pasted without /magnet ------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("magnet:?xt=urn:btih:abc", True),
+    ("A" * 40, True),
+    ("https://example.org/files/ubuntu.torrent", True),
+    ("HTTP://example.org/a.TORRENT?key=1#frag", True),
+    ("https://example.org/a.torrent\n\n" + "b" * 40 + "\nmagnet:?xt=1", True),
+    # A magnet link first keeps its precise error message for the bad line.
+    ("magnet:?xt=1\nnot a link", True),
+    ("https://example.org/page.html", False),
+    ("https://example.org/?file=a.torrent", False),
+    ("https://example.org/a.torrent and more", False),
+    ("https://example.org/a.torrent\nhello", False),
+    ("a" * 39, False), ("g" * 40, False), ("ftp://example.org/a.torrent", False),
+    ("", False), ("  \n ", False), (None, False),
+])
+def test_bare_links_are_recognised(text, expected):
+    assert bot._is_bare_magnet(None, None, SimpleNamespace(text=text)) is expected
+
+
+def test_bare_torrent_address_is_queued(monkeypatch):
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage(" https://example.org/a.torrent\n")
+    asyncio.run(bot.add_bare_magnet(None, msg))
+    assert msg.shown() == ["✅ Magnet added!"]
+    assert session.posted == [{"urls": "https://example.org/a.torrent"}]
+
+
+# --- /pause and /resume -----------------------------------------------------------
+
+class _PauseSession(_DeleteSession):
+    """qBittorrent that only knows one generation of the pause/resume endpoints."""
+    def __init__(self, known, status=200):
+        super().__init__()
+        self.known, self.status, self.posts = known, status, []
+
+    def request(self, method, url, params=None, data=None, **kwargs):
+        path = url.replace("http://qb.invalid/api/v2/torrents/", "")
+        if method == "GET":
+            return super().request(method, url, params=params, data=data, **kwargs)
+        self.posts.append((path, data))
+        return FakeResponse(self.status if path in self.known else 404, "")
+
+
+@pytest.mark.parametrize("known, handler, text, posts, reply", [
+    (("stop", "start"), "pause_command", "/pause", [("stop", {"hashes": "all"})], "⏸ Paused all torrents."),
+    (("pause", "resume"), "pause_command", "/pause",
+     [("stop", {"hashes": "all"}), ("pause", {"hashes": "all"})], "⏸ Paused all torrents."),
+    (("stop", "start"), "resume_command", "/resume", [("start", {"hashes": "all"})], "▶️ Resumed all torrents."),
+    (("pause", "resume"), "resume_command", "/resume  ubuntu",
+     [("start", {"hashes": HASH_A + "|" + HASH_B}), ("resume", {"hashes": HASH_A + "|" + HASH_B})],
+     "▶️ Resumed:\n• Ubuntu __24.04__ <iso>\n• Ubuntu 22.04"),
+    (("stop", "start"), "pause_command", "/pause 24.04", [("stop", {"hashes": HASH_A})],
+     "⏸ Paused:\n• Ubuntu __24.04__ <iso>"),
+    # Nothing matches, or only a torrent without a usable id: no request at all.
+    (("stop", "start"), "pause_command", "/pause debian", [], "🔍 No torrents match: debian"),
+    (("stop", "start"), "pause_command", "/pause fedora", [], "🔍 No torrents match: fedora"),
+    ((), "pause_command", "/pause", [("stop", {"hashes": "all"}), ("pause", {"hashes": "all"})],
+     "❌ Failed: HTTP 404"),
+])
+def test_pause_and_resume(monkeypatch, known, handler, text, posts, reply):
+    session = _PauseSession(known)
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage(text)
+    asyncio.run(getattr(bot, handler)(None, msg))
+    assert session.posts == posts
+    assert msg.shown() == [reply]
+
+
+def test_pause_does_not_retry_real_failures_and_respects_the_allowlist(monkeypatch, capsys):
+    session = _PauseSession(("stop", "start"), status=500)
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage("/pause")
+    asyncio.run(bot.pause_command(None, msg))
+    assert session.posts == [("stop", {"hashes": "all"})] and msg.shown() == ["❌ Failed: HTTP 500"]
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: None)
+    for text, reply in (("/resume", "❌ Failed: could not reach or log in to qBittorrent"),
+                        ("/resume x", "⚠️ Failed to fetch info.")):
+        msg = FakeMessage(text)
+        asyncio.run(bot.resume_command(None, msg))
+        assert msg.shown() == [reply]
+
+    monkeypatch.setattr(bot, "get_qb_session", lambda: pytest.fail("must not reach qBittorrent"))
+    for handler in (bot.pause_command, bot.resume_command):
+        msg = FakeMessage("/pause", user_id=999)
+        asyncio.run(handler(None, msg))
+        assert msg.sent == []
+
+
+def test_pause_and_resume_are_registered_before_the_catch_alls():
+    bot.app.dispatcher.loop.run_until_complete(asyncio.sleep(0))
+    handlers = [h.callback for group in bot.app.dispatcher.groups.values() for h in group
+                if type(h).__name__ == "MessageHandler"]
+    for h in (bot.pause_command, bot.resume_command):
+        assert handlers.index(h) < handlers.index(bot.on_rename_reply)
