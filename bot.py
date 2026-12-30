@@ -398,6 +398,15 @@ def _format_speed(bytes_per_second):
         value /= 1024
     return f"{value:.1f} GB/s"
 
+def _format_size(num_bytes):
+    """Human-readable size, e.g. "120.5 GB"."""
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024:
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
 # qBittorrent reports 8640000 seconds (100 days) when it cannot estimate.
 QB_ETA_UNKNOWN = 8640000
 
@@ -417,12 +426,41 @@ def _format_eta(seconds):
         return f"{hours}h {minutes:02d}m"
     return f"{hours // 24}d {hours % 24}h"
 
-def _format_status(torrents, limit=20):
-    """Render the /status reply: unfinished downloads first, newest first."""
+def _format_totals(server_state):
+    """One-line /status footer: overall speeds and free disk space.
+
+    Takes the "server_state" object of qBittorrent's sync/maindata reply and
+    returns "" when it holds nothing usable, so the footer is simply left out.
+    """
+    if not isinstance(server_state, dict):
+        return ""
+    parts = []
+    if "dl_info_speed" in server_state or "up_info_speed" in server_state:
+        parts.append(f"⬇️ {_format_speed(_num(server_state.get('dl_info_speed')))}")
+        parts.append(f"⬆️ {_format_speed(_num(server_state.get('up_info_speed')))}")
+    free = server_state.get("free_space_on_disk")
+    # Zero is shown too: a full disk is exactly when this line matters.
+    if type(free) in (int, float) and free >= 0:
+        parts.append(f"💾 {_format_size(free)} free")
+    return " · ".join(parts)
+
+def _format_status(torrents, limit=20, query=""):
+    """Render the /status reply: unfinished downloads first, newest first.
+
+    With a query, only torrents whose name contains every word of it (in any
+    letter case) are listed.
+    """
     # Anything that is not a torrent object is skipped rather than crashing.
     torrents = [t for t in torrents or [] if isinstance(t, dict)]
     if not torrents:
         return "📭 No torrents in qBittorrent."
+    words = query.lower().split()
+    if words:
+        torrents = [t for t in torrents
+                    if all(w in str(t.get("name") or "").lower() for w in words)]
+        if not torrents:
+            shown = query if len(query) <= 60 else query[:60] + "…"
+            return f"🔍 No torrents match: {shown}"
     def _progress(t):
         try:
             return float(t.get("progress") or 0)
@@ -459,6 +497,7 @@ HELP_TEXT = (
     "/magnet <link> — add a magnet link (or just send the link)\n"
     "Send a .torrent file — add it to qBittorrent\n"
     "/status — list torrents with progress\n"
+    "/status <words> — only torrents whose name contains them\n"
     "/ping — check the bot is alive\n"
     "/help — show this message"
 )
@@ -517,6 +556,9 @@ async def add_magnet(client, message):
         await message.reply("Usage: /magnet <magnet_link>")
         return
     await _queue_magnet(message, message.text.split(None, 1)[1])
+
+UNRECOGNISED_TEXT = ("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
+                     "or use /help to see the commands.")
 
 def _is_bare_magnet(_, __, message):
     return (message.text or "").lstrip().lower().startswith("magnet:?")
@@ -577,7 +619,22 @@ async def status(client, message):
     if not isinstance(torrents, list):
         await message.reply("⚠️ qBittorrent sent an unexpected reply.")
         return
-    await message.reply(_format_status(torrents))
+    # "/status some words" narrows the list down by name.
+    query = " ".join((message.text or "").split()[1:])
+    text = _format_status(torrents, query=query)
+    # Overall speeds and free disk space: a nicety, so any failure just
+    # leaves the footer out.
+    totals = ""
+    r = await asyncio.to_thread(_qb_request, "GET", "/api/v2/sync/maindata",
+                                params={"rid": 0}, timeout=30)
+    if r is not None and r.status_code == 200:
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            totals = _format_totals(data.get("server_state"))
+    await message.reply(f"{text}\n\n{totals}" if totals else text)
 
 from pyrogram import filters as _filters
 
@@ -627,11 +684,18 @@ async def on_rename_button(client, cq):
 
 @app.on_message(_filters.private & _filters.reply & _filters.text)
 async def on_rename_reply(client, message):
-    if not _user_id_allowed(message.from_user.id):
+    if not user_allowed(message):
         return
     replied = message.reply_to_message
     if not replied or not replied.text or "rn-token:" not in replied.text:
-        return  # not a reply to our rename prompt; ignore
+        # Not an answer to a rename prompt: the user replied to some other
+        # message (Telegram also does this on a swipe). Treat the text as if
+        # it had been sent on its own instead of ignoring it.
+        if _is_bare_magnet(None, None, message):
+            await _queue_magnet(message, message.text.strip())
+        else:
+            await message.reply(UNRECOGNISED_TEXT)
+        return
     # The token is the last thing in the prompt; the file name shown above it
     # may itself contain "rn-token:".
     token = replied.text.rsplit("rn-token:", 1)[1].strip()
@@ -657,8 +721,7 @@ async def on_rename_reply(client, message):
 @app.on_message(filters.private & filters.text & ~filters.reply)
 async def unrecognised(client, message):
     if not user_allowed(message): return
-    await message.reply("🤔 I didn't understand that. Send a magnet link or a .torrent file, "
-                        "or use /help to see the commands.")
+    await message.reply(UNRECOGNISED_TEXT)
 
 def start_server():
     server.run(host="0.0.0.0", port=8000)

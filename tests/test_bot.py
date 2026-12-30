@@ -963,3 +963,100 @@ def test_rename_prompt_is_still_sent_when_the_button_answer_expired(monkeypatch,
     asyncio.run(bot.on_rename_button(Client(), Callback()))
     assert len(sent) == 1 and sent[0][0] == 111 and "old.mkv" in sent[0][1]
     assert "could not answer callback query: RuntimeError" in capsys.readouterr().out
+
+
+# --- replies that are not rename answers ----------------------------------------
+
+def test_reply_to_an_ordinary_message_is_not_silently_dropped(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("must not reach SSH"))
+    session = _AddSession()
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    link = "magnet:?xt=urn:btih:" + "b" * 40
+    # Replying to, say, an earlier "Failed" message with the link again.
+    for earlier in (SimpleNamespace(text="❌ Failed to add magnet: HTTP 502"), SimpleNamespace(text=None)):
+        msg = FakeMessage(link, reply_to=earlier)
+        asyncio.run(bot.on_rename_reply(None, msg))
+        assert msg.shown() == ["✅ Magnet added!"]
+    assert session.posted == [{"urls": link}] * 2
+
+    msg = FakeMessage("thanks", reply_to=SimpleNamespace(text="✅ Magnet added!"))
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.shown() == [bot.UNRECOGNISED_TEXT]
+    assert len(session.posted) == 2
+
+
+def test_rename_reply_without_a_sender_is_ignored(monkeypatch):
+    monkeypatch.setattr(bot, "_ssh_run", lambda cmd: pytest.fail("must not reach SSH"))
+    msg = FakeMessage("New name", reply_to=SimpleNamespace(text="x\nrn-token:abc"))
+    msg.from_user = None
+    asyncio.run(bot.on_rename_reply(None, msg))
+    assert msg.sent == []
+
+
+# --- /status: name filter and totals --------------------------------------------
+
+def test_format_status_filters_by_name():
+    torrents = [{"name": "Ubuntu.24.04.Desktop", "progress": 1, "state": "uploading"},
+                {"name": "debian-13-netinst", "progress": 0.5, "state": "downloading"}]
+    assert bot._format_status(torrents, query="DESKTOP ubuntu").splitlines() == \
+        ["✅ Ubuntu.24.04.Desktop — 100.0% (uploading)"]
+    assert len(bot._format_status(torrents, query="  ").splitlines()) == 2
+    assert bot._format_status(torrents, query="fedora") == "🔍 No torrents match: fedora"
+    assert bot._format_status(torrents, query="x" * 500).endswith("x" * 60 + "…")
+    # An empty client is reported as such, whatever was searched for.
+    assert bot._format_status([], query="fedora") == "📭 No torrents in qBittorrent."
+
+
+@pytest.mark.parametrize("size, expected", [
+    (0, "0 B"), (1023, "1023 B"), (1536, "1.5 KB"), (5 * 1024 ** 3, "5.0 GB"), (3 * 1024 ** 4, "3.0 TB"),
+    (2000 * 1024 ** 4, "2000.0 TB"),
+])
+def test_format_size(size, expected):
+    assert bot._format_size(size) == expected
+
+
+def test_format_totals():
+    state = {"dl_info_speed": 1536, "up_info_speed": 0, "free_space_on_disk": 5 * 1024 ** 3}
+    assert bot._format_totals(state) == "⬇️ 1.5 KB/s · ⬆️ 0 B/s · 💾 5.0 GB free"
+    assert bot._format_totals({"free_space_on_disk": 0}) == "💾 0 B free"
+    assert bot._format_totals({"dl_info_speed": "fast", "free_space_on_disk": None}) == "⬇️ 0 B/s · ⬆️ 0 B/s"
+    for odd in (None, [], "x", {}, {"free_space_on_disk": True}, {"free_space_on_disk": -1},
+                {"free_space_on_disk": float("nan")}):
+        assert bot._format_totals(odd) == ""
+
+
+class _StatusSession:
+    """torrents/info plus a configurable sync/maindata reply."""
+    def __init__(self, maindata):
+        self.maindata, self.calls = maindata, []
+
+    def request(self, method, url, **kwargs):
+        self.calls.append((method, url.replace("http://qb.invalid", ""), kwargs.get("params")))
+        r = FakeResponse(200, "")
+        if url.endswith("/torrents/info"):
+            r.json = lambda: [{"name": "Ubuntu", "progress": 1, "state": "uploading"},
+                              {"name": "Debian", "progress": 1, "state": "uploading"}]
+        elif isinstance(self.maindata, Exception):
+            raise self.maindata
+        else:
+            r.json = lambda: self.maindata
+        return r
+
+
+def test_status_filters_by_name_and_appends_totals(monkeypatch):
+    session = _StatusSession({"rid": 1, "server_state": {"dl_info_speed": 0, "up_info_speed": 2048,
+                                                         "free_space_on_disk": 1024 ** 4}})
+    monkeypatch.setattr(bot, "get_qb_session", lambda: session)
+    msg = FakeMessage("/status  ubu")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["✅ Ubuntu — 100.0% (uploading)\n\n⬇️ 0 B/s · ⬆️ 2.0 KB/s · 💾 1.0 TB free"]
+    assert session.calls == [("GET", "/api/v2/torrents/info", None),
+                             ("GET", "/api/v2/sync/maindata", {"rid": 0})]
+
+
+@pytest.mark.parametrize("maindata", [OSError("boom"), [], {"server_state": None}, {}, "nope"])
+def test_status_still_answers_when_totals_are_unavailable(monkeypatch, maindata, capsys):
+    monkeypatch.setattr(bot, "get_qb_session", lambda: _StatusSession(maindata))
+    msg = FakeMessage("/status")
+    asyncio.run(bot.status(None, msg))
+    assert msg.shown() == ["✅ Ubuntu — 100.0% (uploading)\n✅ Debian — 100.0% (uploading)"]
